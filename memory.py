@@ -95,9 +95,8 @@ def lock_project(directory):
 
 
 class Brain:
-    def __init__(self, root: Path, number):
+    def __init__(self, directory: Path, number):
         self.number = number
-        directory = root / ("principal" if number == 0 else f"worker-{number}")
         directory.mkdir(mode=0o700, exist_ok=True)
         require(not directory.is_symlink() and directory.stat().st_mode & 0o077 == 0, "Private store required")
         self.space = kvspace.KVSpace(f"shm://{directory}/space")

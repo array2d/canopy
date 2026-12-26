@@ -25,17 +25,20 @@ def references(paths, minimum=0):
 
 def response_schema(context):
     text = dict(type="string", minLength=1)
-    if context["actions"] == ["plan"]:
+    if "plan" in context["actions"]:
         workers = dict(type="array", items=record(signature=text, text=text), maxItems=MAXIMUM_WORKERS)
         materials = dict(type="array", items=record(name=text, text=text), maxItems=8)
-        return record(decision=record(action=dict(type="string", enum=["plan"]), materials=materials,
-                                      workers=workers, final=text))
+        planning = record(action=dict(type="string", enum=["plan"]), materials=materials, workers=workers, final=text)
+        if context["actions"] == ["plan"]:
+            return record(decision=planning)
     materials = list(context["materials"])
     visible = materials + list(context["observations"])
     alternatives = []
     for name in context["actions"]:
         action = dict(type="string", enum=[name])
-        if name in ("inspect", "read"):
+        if name == "plan":
+            alternatives.append(planning)
+        elif name in ("inspect", "read"):
             choices = context["inspectable"] if name == "inspect" else context["readable"]
             alternatives.append(record(action=action, sources=references(choices, 1)))
         elif name in ("reply", "report"):
@@ -72,7 +75,7 @@ class Model:
         messages = [dict(role="system", content=instruction), dict(role="user", content=encode(context))]
         require(len(encode(messages).encode()) < 7200, "Context exceeds the input budget")
         schema = response_schema(context)
-        output_limit = 2048 if context["actions"] == ["plan"] else 768
+        output_limit = 2048 if "plan" in context["actions"] else 768
         protocol = self.identity["format"]
         headers = {"Content-Type": "application/json"}
         if protocol == "openai":

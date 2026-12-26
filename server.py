@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import kvspace
 
-from agent_loop import Project
+from agent_loop import DEFAULT_WORKER_LIMIT, Project
 from memory import encode, require
 from model import Model
 
@@ -99,9 +99,10 @@ def main():
     parser.add_argument("--root", type=Path, default=Path.home() / ".canopy" / "project")
     parser.add_argument("--port", type=int, default=8796)
     parser.add_argument("--parallel", type=int, choices=range(1, 9), default=3)
+    parser.add_argument("--worker-limit", type=int, default=DEFAULT_WORKER_LIMIT)
     options = parser.parse_args()
     kvspace.configure(os.environ["KVSPACE_LIBRARY_DIR"])
-    project = Project(options.root, options.parallel)
+    project = Project(options.root, options.parallel, options.worker_limit)
     try:
         with serve(project, options.port) as server:
             print(f"Canopy http://127.0.0.1:{server.server_port}", flush=True)

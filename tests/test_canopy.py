@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import kvspace
 
-from agent_loop import Project, ROLE
+from agent_loop import MINISTER, Project, ROLE
 from memory import XVALUE_HEADER, key, lock_project, parse_signature
 from model import Configuration, Model
 from server import serve
@@ -57,11 +57,11 @@ class Run(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
-    def open(self, choose, parallel=3):
+    def open(self, choose, **options):
         replacement = patch.object(Model, "complete", Script(choose).complete)
         replacement.start()
         self.addCleanup(replacement.stop)
-        self.project = Project(self.root, parallel)
+        self.project = Project(self.root, **options)
         self.addCleanup(self.project.close)
         return self.project
 
@@ -161,6 +161,196 @@ class Run(unittest.TestCase):
             context = project.prepare(worker)["context"]
         self.assertEqual(context["materials"], {"要求":"保留原文", "章节/":[dict(path="卷一/序章", text=body.decode())]})
 
+    def test_registration_replays_each_committed_plan_once(self):
+        for boundary in ("registration", "creation"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                project = self.project = Project(root)
+                try:
+                    self.send("freeze")
+                    self.send("message", text="内部审稿")
+                    principal = project.principal
+                    call = project.prepare(principal)
+                    ticket = len(principal.events) + 1
+                    principal.commit("inference", {key("turns", ticket) + "/context":call}, mode="running", ticket=ticket)
+                    fault = (patch.object(project.minister, "register", side_effect=InterruptedError)
+                             if boundary == "registration" else patch("agent_loop.Brain", side_effect=InterruptedError))
+                    with fault, self.assertRaises(InterruptedError):
+                        project.apply(principal, ticket, call, reviews(), None)
+                    self.assertEqual(len(project.minister.events), 1 if boundary == "registration" else 2)
+                    self.assertFalse(project.workers())
+                finally:
+                    project.close()
+                project = Project(root)
+                try:
+                    minister = project.minister
+                    self.assertTrue((root / "q3" / "space").is_file())
+                    self.assertEqual([event["action"] for event in minister.events], ["appointed", "registered"])
+                    self.assertEqual(minister.events[-1]["keys"], [key("members", 1), key("members", 2)])
+                    self.assertEqual(minister.members.keys(), {MINISTER, 0, 1, 2})
+                    self.assertEqual(minister.ancestors(MINISTER), (0,))
+                    self.assertEqual([worker.state["mode"] for worker in project.workers()], ["ready","ready"])
+                    self.assertFalse(project.running)
+                    with self.assertRaises(ValueError):
+                        minister.register(1, 1, [2])
+                    with self.assertRaises(ValueError):
+                        minister.register(MINISTER, 1, [3])
+                finally:
+                    project.close()
+
+    def test_recursive_directory_updates_survive_restart(self):
+        original = [dict(path="一卷/序章", text="旧稿")]
+        updated = [dict(path="一卷/序章", text="初改")]
+        final = [dict(path="一卷/序章", text="定稿")]
+
+        def choose(instruction, context):
+            mission = context["goal"]
+            if context["actions"] == ["plan"]:
+                if mission == "写书":
+                    return plan("rwfunc 写书() -> (章节/)")
+                return plan("rwfunc 交付(章节/) -> (全书/)", ("rwfunc 总编() -> (inplace 章节/)", "总编"))
+            if "plan" in context["actions"]:
+                self.assertEqual(context["materials"], {"章节/":original})
+                if mission == "总编":
+                    return plan("rwfunc 定稿() -> (inplace 章节/)", ("rwfunc 复审() -> (inplace 章节/)", "复审"))
+                if mission == "复审":
+                    return plan("rwfunc 初改(意见) -> (inplace 章节/)", ("rwfunc 初审(章节/) -> (意见)", "初审"))
+                return publish(context, "修订序章")
+            if mission == "复审":
+                self.assertEqual(context["materials"], {"意见":"修订序章","章节/":original})
+                return publish(context, updated)
+            if mission == "总编":
+                self.assertEqual(context["materials"], {"章节/":updated})
+                return publish(context, final)
+            return publish(context, original if mission == "写书" else context["materials"]["章节/"])
+
+        with patch.object(Model, "complete", Script(choose).complete):
+            self.project = Project(self.root, parallel=1)
+            try:
+                self.send("message", text="写书")
+                self.settled()
+                self.send("freeze")
+                self.send("message", text="审稿")
+                for number in (0,1,2):
+                    self.send("step", number)
+                    self.settled()
+                self.assertEqual(self.project.minister.ancestors(3), (0,1,2))
+            finally:
+                self.project.close()
+            self.project = Project(self.root, parallel=1)
+            self.addCleanup(self.project.close)
+            self.send("thaw")
+            snapshot = self.settled()
+            self.assertEqual(snapshot["conversation"][-1]["outputs"], {"全书/":final})
+            self.assertEqual(snapshot["minister"]["role"], "社会关系部长")
+            self.assertEqual(snapshot["minister"]["keys"], [ROLE, *(key("members", number) for number in (0,MINISTER,1,2,3))])
+            minister = self.project.minister
+            self.assertEqual(len(minister.events), 4)
+            for worker in self.project.workers():
+                record = self.project.value(self.project.principal, f"{MINISTER}:" + key("members",worker.number))
+                self.assertEqual(record, dict(number=worker.number, role="工作脑", parent=worker.number-1, goal=2, workbench=1))
+                self.assertLessEqual(minister.events[worker.number]["time"], worker.events[0]["time"])
+                for reader, target in ((minister, worker), (worker, minister)):
+                    with self.assertRaises(ValueError):
+                        self.project.value(reader, f"{target.number}:" + ROLE)
+            self.assertEqual([event["brain"] for event in snapshot["events"] if event["action"]=="report"], [3,2,1])
+            self.assertEqual(snapshot["brains"][1]["report"]["signature"], "rwfunc 总编() -> (inplace 章节/)")
+            self.assertEqual(snapshot["brains"][1]["final"]["signature"], "rwfunc 定稿() -> (inplace 章节/)")
+            for worker in self.project.workers():
+                self.assertEqual(worker.argument(key("arguments",2) + "/章节/"), original)
+                self.assertEqual(sum(event["action"]=="assigned" for event in worker.events), 1)
+            for ancestor in range(3):
+                self.assertEqual(self.project.value(self.project.brains[ancestor], "3:" + ROLE),
+                                 self.project.brains[3].read(ROLE))
+
+    def test_sibling_plans_use_disjoint_names_and_permissions(self):
+        overlap = threading.Barrier(2)
+        def choose(instruction, context):
+            mission = context["goal"]
+            if context["actions"] == ["plan"]:
+                return plan("rwfunc 合并(甲稿, 乙稿) -> (成稿)", ("rwfunc 撰写(甲) -> (甲稿)", "甲"),
+                            ("rwfunc 撰写(乙) -> (乙稿)", "乙"), 甲="甲材料", 乙="乙材料")
+            if "reply" in context["actions"]:
+                return publish(context, "、".join(context["materials"].values()))
+            if mission == "摘录":
+                overlap.wait(3)
+                return publish(context, next(iter(context["materials"].values())))
+            if "plan" in context["actions"]:
+                return plan(f"rwfunc 整理(草稿) -> ({mission}稿)", (f"rwfunc 摘录({mission}) -> (草稿)", "摘录"))
+            return publish(context, context["materials"]["草稿"])
+
+        project = self.open(choose)
+        self.send("message", text="甲材料和乙材料")
+        snapshot = self.settled()
+        self.assertEqual(snapshot["conversation"][-1]["outputs"], {"成稿":"甲材料、乙材料"})
+        for leaf in [project.brains[3], project.brains[4]]:
+            parent = project.parent(leaf)
+            other = project.brains[3-parent.number]
+            self.assertEqual(project.minister.members[leaf.number]["workbench"], 1)
+            self.assertEqual(project.value(parent, f"{leaf.number}:" + ROLE), leaf.read(ROLE))
+            self.assertEqual(len(leaf.entries("/arguments/")), 1)
+            for reader, target in ((leaf, parent), (other, leaf), (leaf, project.brains[7-leaf.number])):
+                with self.assertRaises(ValueError):
+                    project.value(reader, f"{target.number}:" + ROLE)
+
+    def test_nested_plan_cannot_expand_its_contract(self):
+        attempts = [plan("rwfunc 交付(草稿) -> (改名)", ("rwfunc 写作() -> (草稿)", "写作")),
+                    plan("rwfunc 交付(草稿) -> (交稿)", ("rwfunc 写作(秘密) -> (草稿)", "写作")),
+                    plan("rwfunc 交付(草稿) -> (交稿)", ("rwfunc 写作() -> (草稿)", "写作"), 原文="写作"),
+                    plan("rwfunc 交付(草稿) -> (交稿)", ("rwfunc 写作(草稿二) -> (草稿)", "一"),
+                         ("rwfunc 修订(草稿) -> (草稿二)", "二"))]
+        def choose(instruction, context):
+            if context["actions"] == ["plan"]:
+                return plan("rwfunc 汇合(交稿) -> (答复)", ("rwfunc 编辑(原文) -> (交稿)", "写作"),
+                            原文="正文", 秘密="保密")
+            return candidate
+        project = self.open(choose)
+        for candidate in attempts:
+            with self.subTest(candidate=candidate):
+                self.send("message", text="正文，保密")
+                snapshot = self.settled()
+                self.assertEqual(snapshot["brains"][-1]["state"]["mode"], "interrupted")
+                worker, = project.workers()
+                self.assertFalse(worker.entries("/delegations/"))
+
+    def test_stopping_a_parent_revokes_only_its_branch(self):
+        entered = threading.Event()
+        release = threading.Event()
+        def choose(instruction, context):
+            if context["actions"] == ["plan"]:
+                return reviews()
+            if context["goal"] == "one":
+                return plan("rwfunc 汇总(材料) -> (甲)", ("rwfunc 采集() -> (材料)", "采集"))
+            if context["goal"] == "采集":
+                entered.set()
+                release.wait(4)
+            return publish(context, "完成")
+        project = self.open(choose)
+        self.send("message", text="双路核对")
+        try:
+            self.assertTrue(entered.wait(3))
+            self.send("stop", 1)
+        finally:
+            release.set()
+        snapshot = self.settled()
+        self.assertEqual([brain["state"]["mode"] for brain in snapshot["brains"]],
+                         ["blocked", "stopped", "completed", "stopped"])
+        self.assertEqual(project.brains[3].events[-1]["action"], "discarded")
+        self.assertFalse(project.brains[3].entries("/results/"))
+
+    def test_shared_worker_limit_reserves_the_final_call(self):
+        def choose(instruction, context):
+            if context["actions"] == ["plan"]:
+                return plan("rwfunc 答复(成果) -> (答复)", ("rwfunc 处理() -> (成果)", "拆分"))
+            if "plan" in context["actions"]:
+                return plan("rwfunc 汇总(下一项) -> (成果)", ("rwfunc 执行() -> (下一项)", "最后一层"))
+            return publish(context, "完成")
+        self.open(choose, worker_limit=2, parallel=1)
+        self.send("message", text="分层汇总")
+        snapshot = self.settled()
+        self.assertEqual([brain["state"]["mode"] for brain in snapshot["brains"]], ["completed"] * 3)
+        self.assertEqual([event["brain"] for event in snapshot["events"] if event["action"] == "plan"], [0,1])
+
     def test_invalid_graph_never_delivers(self):
         invalid = [
             plan("rwfunc 缺失(未知) -> (答复)"),
@@ -198,9 +388,9 @@ class Run(unittest.TestCase):
                 return publish(context, "五")
             observations = context["observations"]
             if not observations:
-                report, = context["inspectable"]
-                self.assertIn(":/reports/", report)
-                return dict(action="inspect", sources=[report])
+                report, = [source for source in context["inspectable"] if ":/reports/" in source]
+                return dict(action="inspect", sources=[report, f"{MINISTER}:" + key("members", 1)])
+            self.assertEqual(observations[f"{MINISTER}:" + key("members", 1)]["parent"], 0)
             original = "1:" + key("arguments", 1) + "/原文"
             if original not in observations:
                 self.assertIn(original, context["inspectable"])
@@ -526,8 +716,10 @@ class Run(unittest.TestCase):
         self.project.configure(data)
         self.addCleanup(self.project.close)
         self.assertGreater(self.project.configuration.for_workbench(0).test()["output"], 0)
-        for text, expected in [("一批货物颜色为蓝色，数量是 17 件。分别独立核对颜色和数量，再合并两项结果写一句验收结论。", ["蓝","17"]),
-                               ("铜钥匙刻着37，灯塔明信片没有邮戳。先分别整理两条线索，再合并成一个线索目录，各自一个子路径。", ["37","邮戳"])]:
+        for text, expected, parent in [
+                ("一批货物颜色为蓝色，数量是 17 件。分别独立核对颜色和数量，再合并两项结果写一句验收结论。", ["蓝","17"], 0),
+                ("铜钥匙刻着37，灯塔明信片没有邮戳。先分别整理两条线索，再合并成一个线索目录，各自一个子路径。", ["37","邮戳"], 0),
+                ("货物颜色为蓝色，货物数量为17件。请主脑只委派一个验收主管，主管必须再派两个下级工作脑分别核对颜色和数量，然后汇总验收结论。主脑根据主管的结论写一句话。", ["蓝","17"], 1)]:
             with self.subTest(text=text), tempfile.TemporaryDirectory() as folder:
                 self.project.configuration.save(Path(folder))
                 project = Project(Path(folder))
@@ -538,9 +730,11 @@ class Run(unittest.TestCase):
                         self.assertLess(time.monotonic(), deadline)
                         time.sleep(0.2)
                     snapshot = project.snapshot()
-                    self.assertEqual([brain["state"]["mode"] for brain in snapshot["brains"]], ["completed"] * 3)
+                    self.assertEqual([brain["state"]["mode"] for brain in snapshot["brains"]], ["completed"] * (parent+3))
+                    children = snapshot["brains"][-2:]
+                    self.assertEqual([child["ancestors"][-1] for child in children], [parent,parent])
                     answer = snapshot["conversation"][-1]
-                    self.assertEqual({source.split(":")[0] for source in answer["sources"]}, {"1","2"})
+                    self.assertEqual({source.split(":")[0] for source in answer["sources"]}, {"1"} if parent else {"1","2"})
                     for fragment in expected:
                         self.assertIn(fragment, str(answer["outputs"]))
                     if "目录" in text:
@@ -548,10 +742,10 @@ class Run(unittest.TestCase):
                         self.assertTrue(name.endswith("/"))
                         self.assertEqual(len(answer["outputs"][name]), 2)
                     events = snapshot["events"]
-                    starts = [event["time"] for event in events if event["action"] == "inference" and event["brain"]]
-                    reports = [event["time"] for event in events if event["action"] == "report"]
+                    starts = [event["time"] for event in events if event["action"] == "inference" and event["brain"] > parent]
+                    reports = [event["time"] for event in events if event["action"] == "report" and event["brain"] > parent]
                     self.assertLess(max(starts), min(reports))
                     self.assertGreaterEqual(next(event["time"] for event in reversed(events)
-                                                 if event["action"] == "inference" and not event["brain"]), max(reports))
+                                                 if event["action"] == "inference" and event["brain"] == parent), max(reports))
                 finally:
                     project.close()

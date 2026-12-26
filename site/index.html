@@ -10,7 +10,7 @@
 <body>
 <header>
   <div class="brand"><svg width="32" height="32" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path d="M16 1 26 11H6Z"/><path opacity=".8" d="M8 14H24L30 20H2Z"/><path opacity=".55" d="M7 23H25L31 29H1Z"/><path d="M14 28H18V32H14Z"/></svg>Canopy</div>
-  <nav><button id="home" aria-pressed="true">对话与成果</button><button id="monitor" aria-pressed="false">运行详情</button><button id="permissions" aria-pressed="false">空间权限</button><button id="models" aria-pressed="false">模型配置</button></nav>
+  <nav><button id="home" aria-pressed="true">对话与成果</button><button id="monitor" aria-pressed="false">运行详情</button><button id="permissions" aria-pressed="false">组织与权限</button><button id="models" aria-pressed="false">模型配置</button></nav>
   <div class="connection"><span id="model"></span><span id="health">连接中</span></div>
 </header>
 <main>
@@ -21,7 +21,7 @@
     <div id="messages" aria-live="polite"></div>
     <div id="activity"></div>
     <form id="composer">
-      <div class="line"><label for="message">你的需求</label><button type="button" id="example">验收示例</button><button type="button" id="novel">小说示例</button></div>
+      <div class="line"><label for="message">你的需求</label><button type="button" id="example">验收示例</button><button type="button" id="novel">小说示例</button><button type="button" id="recursive">分层示例</button></div>
       <textarea id="message" rows="3" placeholder="描述想要的成果，主脑会自行拆分任务…" required></textarea>
       <div class="line"><span id="warning"></span><button class="solid" id="send" disabled>发送给主脑 ↑</button></div>
     </form>
@@ -32,7 +32,7 @@
   </section>
   </div>
   <div id="workspace" hidden>
-  <section class="summary">
+  <section class="summary" id="runSummary">
     <div><div class="line"><strong id="title">主脑</strong><span class="badge" id="state"></span></div><div id="metrics"></div></div>
     <div id="monitorControls" class="line"><button id="follow">跟随最新</button><button id="freeze" class="solid" disabled>暂停全部</button></div>
   </section>
@@ -89,7 +89,7 @@
       <section>
         <h2>模型分配<span>从下次调用生效</span></h2>
         <div id="assignments"></div>
-        <p class="muted">每个新目标按委派顺序从工作台 1 开始。未单独选择的工作台使用默认模型。</p>
+        <p class="muted">每个脑的直属下级按委派顺序从工作台 1 开始。同一编号共用模型配置，未单独选择时使用默认模型。</p>
       </section>
     </div>
   </div>

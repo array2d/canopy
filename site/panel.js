@@ -1,5 +1,6 @@
 const find = name => document.getElementById(name)
 const labels = {
+  appointed:"任命社会关系部长", registered:"登记下级工作脑",
   created:"创建主脑", message:"收到用户消息", reserved:"等待任务投递", assigned:"收到任务与输入", inference:"调用模型", delegate:"委派工作脑",
   wait:"等待报告", notified:"收到工作脑通知", inspect:"只读查阅", read:"读取本脑记录", report:"发布报告",
   gap:"材料不足", reply:"回复用户", focus:"展开探索", summarize:"归纳发现",
@@ -8,7 +9,8 @@ const labels = {
   plan:"生成任务计划", bound:"输入已就绪", blocked:"上游未交付",
   idle:"待命", ready:"就绪", waiting:"等待上游", running:"推理中", completed:"已完成"
 }
-const brainName = number => number ? "工作脑 " + number : "主脑"
+const member = number => number === snapshot.minister.number ? snapshot.minister : snapshot.brains[number]
+const brainName = number => member(number).role + (number > 0 ? " " + number : "")
 const element = (tag, text = "", style = "") => {
   const node = document.createElement(tag)
   node.textContent = text
@@ -40,20 +42,25 @@ let target = 0
 let loading = 0
 let pending = false
 let generation = 0
-const active = brain => ["ready","running","waiting","interrupted"].includes(brain.state.mode)
+const active = brain => ["reserved","ready","running","waiting","interrupted"].includes(brain.state.mode)
+const lineage = brain => [...brain.ancestors,brain.number].join(".")
+const familyOrder = (left,right) => lineage(left).localeCompare(lineage(right),"en",{numeric:true})
+const organization = () => [...snapshot.brains,snapshot.minister].sort(familyOrder)
+const canInspect = (source,target) => member(target).ancestors.includes(source)
 const frozen = () => snapshot.brains[0].state.frozen
 function status(brain) {
+  if (brain === snapshot.minister) return "常驻"
   if (active(brain) && (frozen() || brain.state.paused)) return labels.paused
   if (!brain.number && brain.state.mode === "running" && !brain.state.task) return "正在拆分任务"
   return labels[brain.state.mode]
 }
-const current = () => snapshot.brains[selected.brain]
+const current = () => member(selected.brain)
 const latest = number => snapshot.events.findLast(event => event.brain === number)
 const eventPath = event => "/events/@int64:" + event.sequence
-const eventNode = event => event.keys.find(path => /^\/(reports|conversation|delegations|summaries)\//.test(path)) || event.keys[0] || eventPath(event)
+const eventNode = event => event.keys.find(path => /^\/(reports|conversation|delegations|summaries|members)\//.test(path)) || event.keys[0] || eventPath(event)
 function selectEvent(event, path = eventNode(event)) {
   selected = {brain:event.brain, event, path}
-  target = event.brain ? 0 : snapshot.brains.length - 1
+  target = organization().find(brain=>brain.parent === event.brain)?.number ?? event.brain
 }
 function choose(event, path) {
   tracking = false
@@ -69,7 +76,7 @@ function link(number, path, caption) {
   return button(caption || path, () => jump(number,path), "link", selected.brain === number && selected.path === path)
 }
 function referenceLink(number, source) {
-  const qualified = source.match(/^(\d+):(\/.*)$/)
+  const qualified = source.match(/^(-?\d+):(\/.*)$/)
   const owner = qualified ? Number(qualified[1]) : number
   const path = qualified ? qualified[2] : source
   return link(owner, path, brainName(owner) + " · " + path + " ↗")
@@ -100,14 +107,17 @@ function directory(brain) {
 }
 function people() {
   const brain = current()
-  find("total").textContent = "1 + " + (snapshot.brains.length - 1)
-  find("people").replaceChildren(...snapshot.brains.map(member => {
+  const members = organization()
+  find("total").textContent = members.length + " 个脑"
+  find("people").replaceChildren(...members.map(member => {
     const row = button("", () => choose(latest(member.number)), member.number ? "row" : "row primary", member.number === brain.number)
     const identity = element("span")
     identity.append(element("strong",brainName(member.number)))
+    if (member.ancestors.length > 1) identity.append(element("small"," ← " + brainName(member.parent)))
+    if (member === snapshot.minister) identity.append(element("div","主脑直属 · q3/space","muted"))
     const model = member.state.mode === "running" || member.number && !active(member) ? member.state.model : snapshot.models[member.workbench]
     if (model) identity.append(element("div",(member.number ? "工作台 " + member.workbench + " · " : "") + model.name,"muted"))
-    if (member.number) identity.append(element("div",member.mission,"muted mission"))
+    if (member.number > 0) identity.append(element("div",member.mission,"muted mission"))
     row.append(identity,element("small",status(member)))
     return row
   }))
@@ -127,7 +137,7 @@ function people() {
       controls.append(step)
     }
     if (brain.number) controls.append(button("终止委派", () => {
-      if (confirm("终止" + brainName(brain.number) + "？保留已有证据，无法恢复这次委派。")) command("stop",brain.number)
+      if (confirm("终止" + brainName(brain.number) + "及其所有未完成的下级任务？已有成果保留，终止后无法恢复。")) command("stop",brain.number)
     },"danger"))
   }
   if (active(brain)) controls.append(element("small","剩余 " + brain.state.remaining + " 次调用"))
@@ -137,9 +147,9 @@ function timeline() {
   const stream = find("timeline")
   find("streamHeading").textContent = permissions ? "选择访问目标" : "事件时间线 · 最新在前"
   if (permissions) {
-    stream.replaceChildren(...snapshot.brains.map(member => {
+    stream.replaceChildren(...organization().map(member => {
       const row = button(brainName(member.number) + " · KVSpace", () => {target=member.number; render()}, "row",target===member.number)
-      row.append(element("span", member.number === selected.brain ? "本脑读写" : selected.brain ? "不可见" : "只读","muted"))
+      row.append(element("span", member.number === selected.brain ? "本脑读写" : canInspect(selected.brain,member.number) ? "只读" : "不可见","muted"))
       return row
     }))
     return
@@ -156,6 +166,22 @@ function timeline() {
   if (tracking) stream.scrollTop = 0
   else stream.querySelector('[aria-pressed="true"]')?.scrollIntoView({block:"nearest"})
 }
+function registration(brain) {
+  return button("登记原文 ↗",()=>details(snapshot.minister.number,"/members/@int64:" + brain.number),"plain")
+}
+function showRegistry(area) {
+  area.append(element("h3","组织名册 · q3/space"),element("p","社会关系部长负责登记所有层级，不占工作台，不调用模型。","muted"))
+  for (const brain of organization()) {
+    const row = element("div","","line registry")
+    const identity = element("div")
+    identity.append(element("strong",brainName(brain.number)))
+    const relation = brain.parent === null ? "组织根节点" : "直属 " + brainName(brain.parent)
+    const route = brain.number > 0 ? " · 目标 " + brain.goal + " · 工作台 " + brain.workbench : ""
+    identity.append(element("div",relation + route,"muted"))
+    row.append(identity,registration(brain))
+    area.append(row)
+  }
+}
 async function inspect() {
   const order = ++loading
   const area = find("inspector")
@@ -165,9 +191,11 @@ async function inspect() {
   find("details").setAttribute("aria-pressed",String(!prompts))
   find("prompts").setAttribute("aria-pressed",String(prompts))
   if (permissions) {
-    const access = target === brain ? "可读，本脑只能通过动作追加记录" : brain ? "拒绝读取，工作脑仅持有本地副本" : "只读，不能修改对方记录"
-    area.replaceChildren(element("h3",brainName(brain) + " → " + brainName(target)),element("code",access),
-      element("h3","允许的动作"),element("p",brain ? "读取本地材料、展开探索、归纳、发布报告或缺口。" : "生成签名、读取材料、探索、查阅工作脑和答复用户。"),
+    const access = target === brain ? "本脑可读写，只能追加记录" : canInspect(brain,target) ? "下级空间只读，不能修改对方记录" : "不可读取上级或其他分支的空间"
+    area.replaceChildren(element("h3",brainName(brain) + " → " + brainName(target)),element("code",access))
+    if (current() === snapshot.minister) return showRegistry(area)
+    area.append(element("h3","隶属关系"),element("p",[...current().ancestors,brain].map(brainName).join(" → ")),registration(current()),
+      element("h3","允许的动作"),element("p","读取本地材料、拆分任务、查阅下级和汇总成果。" + (brain ? "按上级指定的写参交付。" : "向用户答复。")),
       element("h3","用户对话"),element("p",brain ? "不可用" : "唯一入口"))
     return
   }
@@ -231,7 +259,7 @@ function render() {
   find("state").textContent = frozen() ? "全局暂停" : status(principal)
   find("metrics").textContent = snapshot.running.length + " 个在途调用 · " + usage.toLocaleString() + " 已结算词元 · " + snapshot.events.length + " 条事件"
   find("follow").textContent = tracking ? "正在跟随" : "跟随最新"
-  find("follow").disabled = tracking || permissions
+  find("follow").disabled = tracking
   people()
   timeline()
   inspect().catch(error=>notice(error.message))
@@ -308,6 +336,7 @@ function example(text) {
   find("message").focus()
 }
 find("example").onclick = ()=>example("一批货物颜色为蓝色，数量是 17 件。分别独立核对颜色和数量，再合并两项结果写一句验收结论。")
+find("recursive").onclick = ()=>example("货物颜色为蓝色，货物数量为17件。请主脑只委派一个验收主管，主管必须再派两个下级工作脑分别核对颜色和数量，然后汇总验收结论。主脑根据主管的结论写一句话。")
 find("novel").onclick = ()=>example("小说《退潮日》里，守塔人秦雾天生失聪，凌晨三点灯塔熄灭，三点零五分海面出现蓝光。请分别整理人物设定和时间线，再结合这两份材料写一段一百字以内的开篇。")
 find("composer").onsubmit = event=>{
   event.preventDefault()
@@ -340,8 +369,7 @@ function showWorkers() {
   const goal = snapshot.brains[0].state.goal
   const workers = snapshot.brains.filter(brain=>brain.number && brain.state.goal === goal)
   document.querySelectorAll("#assignments small").forEach((node,index)=>{
-    const worker = workers.find(brain=>brain.workbench === index+1)
-    node.textContent = worker ? brainName(worker.number) : ""
+    node.textContent = workers.filter(brain=>brain.workbench === index+1).map(worker=>brainName(worker.number)).join("、")
   })
 }
 function showRoutes() {
@@ -492,9 +520,11 @@ function showView() {
   const page = pages.includes(route) ? route : "home"
   const home = page === "home"
   permissions = page === "permissions"
+  find("runSummary").hidden = permissions
   if (permissions) {
     tracking = false
     prompts = false
+    selectEvent(latest(snapshot.minister.number))
   }
   find("outputs").hidden = !home
   find("workspace").hidden = page !== "monitor" && !permissions
@@ -558,28 +588,33 @@ function showConversation() {
   const last = messages.lastElementChild
   messages.scrollTop += last.getBoundingClientRect().top - messages.getBoundingClientRect().top - 16
 }
-function showTask(parent,brain) {
-  const task = brain.state.task
+function showTask(parent,brain,task=brain.state.task) {
   if (!task) return
   const providers = new Set(Object.values(task.providers || {}))
   const row = element("div","","dependencies")
+  const owner = task === brain.final ? brain.number : brain.parent ?? 0
+  if (task === brain.final && brain.number) row.append(element("small","本脑汇合"))
   if (!providers.size) row.append(element("small",brain.number ? "独立任务" : "主脑直接完成"))
   for (const number of providers) {
-    row.append(number ? button("依赖 " + brainName(number) + " ↗",()=>openReport(number),"plain") : element("small","主脑提供材料"))
+    row.append(number === owner ? element("small",brainName(owner) + " · 提供材料") :
+      button("依赖 " + brainName(number) + " ↗",()=>openReport(number),"plain"))
   }
   parent.append(row,element("code",task.signature))
 }
 function workerReport(worker) {
-  const card = element("article")
+  const owner = worker.parent
+  const card = element("article","",owner ? "branch" : "")
   card.id = "worker-" + worker.number
   card.tabIndex = -1
   const heading = element("div","","line")
   heading.append(element("strong",brainName(worker.number)),element("span",status(worker),"badge"))
+  if (owner) heading.append(button("上级 " + brainName(owner) + " ↗",()=>openReport(owner),"plain"))
   if (worker.state.model) heading.append(element("small",worker.state.model.name))
   if (find("reportScope").value === "all") heading.append(element("small","目标 " + worker.state.goal))
   heading.append(button("运行详情 ↗",()=>details(worker.number),"plain"))
   card.append(heading,element("div",worker.mission,"muted"))
   showTask(card,worker)
+  if (worker.final) showTask(card,worker,worker.final)
   if (worker.state.error) card.append(element("p",worker.state.error,"danger"))
   if (worker.state.mode === "interrupted") card.append(button("恢复此脑",()=>command("resume",worker.number)))
   if (worker.report) {
@@ -589,6 +624,10 @@ function workerReport(worker) {
       evidence.open = Boolean(find(card.id)?.querySelector("details[open]"))
       evidence.append(element("summary","引用依据 · " + worker.report.sources.length))
       for (const source of worker.report.sources) {
+        if (!source.startsWith("/")) {
+          evidence.append(citation(source))
+          continue
+        }
         const content = element("div")
         const read = async ()=>{
           const {value} = await request("/node?" + new URLSearchParams({brain:worker.number,path:source}))
@@ -606,7 +645,7 @@ function showReports() {
   const reports = find("reports")
   const all = find("reportScope").value === "all"
   const workers = snapshot.brains.slice(1).filter(worker=>all || worker.state.goal === snapshot.brains[0].state.goal)
-  workers.sort((left,right)=>right.state.goal-left.state.goal)
+  workers.sort((left,right)=>right.state.goal-left.state.goal || familyOrder(left,right))
   reports.replaceChildren(...workers.map(workerReport))
   const principal = snapshot.brains[0]
   if (!all && principal.state.task?.providers) {

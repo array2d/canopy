@@ -29,6 +29,7 @@ section{min-width:0;background:var(--paper);border:1px solid var(--edge);border-
 #metrics{margin-top:5px;font-variant-numeric:tabular-nums}
 .badge{background:var(--mint);color:var(--teal);font-weight:600;font-size:12px;padding:3px 8px;border-radius:6px}
 .panels{display:grid;grid-template-columns:minmax(240px,25fr) minmax(290px,34fr) minmax(325px,41fr);gap:13px;height:calc(100dvh - 205px);min-height:425px}
+@media(min-width:936px){#runSummary[hidden]+.panels{height:calc(100dvh - 97px)}}
 .column{display:flex;flex-direction:column;min-height:0}
 h2,#tabs{padding:0 17px;min-height:49px;margin:0;border-bottom:1px solid var(--edge);font-size:15px;font-weight:650}
 #tabs button{height:49px;font-size:14px}
@@ -56,6 +57,8 @@ summary{padding:4px;color:var(--soft)}
 #tree button[aria-pressed=true]{color:var(--teal);background:var(--mint)}
 #inspector{padding:15px 18px}
 #inspector .line{justify-content:space-between}
+#inspector .registry{border-top:1px solid var(--edge);padding:12px 0}
+#inspector .registry button{color:var(--teal)}
 #inspector .line button{padding:4px 8px;font-size:12px}
 code,pre{display:block;font:12px/1.65 var(--mono);background:var(--page);color:var(--ink);white-space:pre-wrap;padding:10px;border-radius:7px;margin:9px 0;overflow-wrap:anywhere}
 code{color:var(--teal)}
@@ -89,6 +92,8 @@ textarea{width:100%;resize:vertical;display:block;padding:10px 12px}
 #messages .empty strong{color:var(--ink);font-size:20px}
 #reports{padding:0 20px}
 #reports article{padding:20px 4px 22px}
+#reports article.branch{border-left:2px solid var(--edge);margin-left:8px;padding-left:16px}
+#reports article.branch .line button.plain:first-of-type{margin-left:0;color:var(--teal)}
 #reports article+article{border-top:1px solid var(--edge)}
 #reports article:focus{outline:none;background:var(--mint);box-shadow:0 0 0 12px var(--mint)}
 #reports strong{font-size:15px;color:var(--teal)}
