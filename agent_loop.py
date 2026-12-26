@@ -17,9 +17,9 @@ def goal_path(goal):
     return "/prompt" + key("goals", goal)
 
 
-def initial(goal, limit, task):
-    return dict(goal=goal, focus=goal_path(goal), mode="waiting" if task else "ready", paused=False, ticket=None,
-                remaining=limit, observations=[], task=task, error="", rejected=None)
+def initial(goal, limit, mode):
+    return dict(goal=goal, focus=goal_path(goal), mode=mode, paused=False, ticket=None,
+                remaining=limit, observations=[], task=None, error="", rejected=None)
 
 
 def compile_plan(proposal, first, goal, history, text):
@@ -96,7 +96,7 @@ class Project:
             self.principal.commit("created", {ROLE: "你是本项目唯一对用户负责的主脑。"},
                                   mode="idle", goal=0, paused=False, frozen=False, remaining=0)
         for path in self.principal.entries("/delegations/"):
-            self.deliver(self.principal.read(path))
+            self.reserve(self.principal.read(path))
         for brain in self.brains.values():
             if brain.state["mode"] == "running":
                 brain.commit("interrupted", mode="interrupted", ticket=None, paused=True,
@@ -116,18 +116,13 @@ class Project:
         return [brain for number, brain in self.brains.items()
                 if number and brain.state["goal"] == self.principal.state["goal"]]
 
-    def deliver(self, assignment):
+    def reserve(self, assignment):
         previous = self.brains[assignment["number"] - 1]
         brain = Brain(self.root, assignment["number"])
         brain.workbench = previous.workbench + 1 if previous.state["goal"] == assignment["goal"] else 1
         self.brains[brain.number] = brain
-        if brain.events:
-            return
-        goal = assignment["goal"]
-        task = assignment["task"]
-        values = {ROLE: self.principal.read(goal_path(goal) + "/program"),
-                  goal_path(goal) + "/instruction": assignment["text"], goal_path(goal) + "/task": task}
-        brain.commit("assigned", values, **initial(goal, 6, task))
+        if not brain.events:
+            brain.commit("reserved", **initial(assignment["goal"], 6, "waiting"))
 
     def reconcile(self):
         principal = self.principal.state
@@ -140,7 +135,8 @@ class Project:
             brain = self.brains[number]
             if brain.state["mode"] != "waiting":
                 continue
-            task = brain.state["task"]
+            assignment = self.principal.read(key("delegations", number)) if number else principal
+            task = assignment["task"]
             providers = task["providers"]
             upstream = {source: self.brains[source].state["mode"] for source in providers.values() if source}
             if ACTIVE.intersection(upstream.values()):
@@ -156,8 +152,16 @@ class Project:
                 if not source and not number:
                     continue
                 path = key("results", principal["goal"]) + "/" + name if source else principal["roots"][name]
-                values.update(leaves(task["inputs"][name], self.brains[source].argument(path)))
-            brain.commit("bound", values, mode="ready")
+                values.update(self.brains[source].copy_argument(path, task["inputs"][name]))
+            if number:
+                task.pop("providers")
+                goal = goal_path(principal["goal"])
+                values[ROLE] = self.principal.read(goal + "/program")
+                values[goal + "/instruction"] = assignment["text"]
+                values[goal + "/task"] = task
+                brain.commit("assigned", values, mode="ready", task=task)
+            else:
+                brain.commit("bound", values, mode="ready")
 
     def next_message(self):
         return key("conversation", len(self.principal.entries("/conversation/")) + 1)
@@ -184,7 +188,7 @@ class Project:
                           goal_path(goal) + "/planner": (PROMPTS / "principal.md").read_text(),
                           goal_path(goal) + "/program": (PROMPTS / "worker.md").read_text(),
                           self.next_message(): dict(role="user", text=text, goal=goal)}
-                brain.commit("message", values, command=command, **initial(goal, 18, None),
+                brain.commit("message", values, command=command, **initial(goal, 18, "ready"),
                              history=state.get("results", {}), results={}, order=[])
             elif action in ("freeze", "thaw"):
                 require(number == 0 and state["frozen"] == (action == "thaw"), "全局状态不匹配")
@@ -393,7 +397,19 @@ class Project:
         brain.commit(action, values, usage=usage, **changes)
         if action == "plan":
             for number in tasks:
-                self.deliver(values[key("delegations", number)])
+                self.reserve(values[key("delegations", number)])
+
+    def describe(self, brain):
+        state = brain.state.copy()
+        if brain.number:
+            assignment = self.principal.read(key("delegations", brain.number))
+            mission = assignment["text"]
+            state["task"] = assignment.get("task")
+        else:
+            mission = brain.read(goal_path(state["goal"]) + "/instruction") if state["goal"] else ""
+        return dict(number=brain.number, workbench=brain.workbench, state=state, keys=list(brain.published),
+                    report=next((brain.expand(brain.read(path)) for path in brain.entries("/reports/")), None),
+                    mission=mission)
 
     def snapshot(self):
         with self.lock:
@@ -402,10 +418,7 @@ class Project:
                         configurationPath=str(self.root / "config.json"),
                         revision=sum(bool(event["command"]) for event in events),
                         running=sorted(self.running), events=events,
-                        brains=[dict(number=brain.number, workbench=brain.workbench, state=brain.state.copy(), keys=list(brain.published),
-                                     report=next((brain.expand(brain.read(path)) for path in brain.entries("/reports/")), None),
-                                     mission=brain.read(goal_path(brain.state["goal"]) + "/instruction") if brain.state["goal"] else "")
-                                for brain in self.brains.values()],
+                        brains=[self.describe(brain) for brain in self.brains.values()],
                         conversation=[dict(path=path, **self.principal.expand(self.principal.read(path)))
                                       for path in self.principal.entries("/conversation/")])
 

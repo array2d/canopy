@@ -1,6 +1,6 @@
 const find = name => document.getElementById(name)
 const labels = {
-  created:"创建主脑", message:"收到用户消息", assigned:"收到委派", inference:"调用模型", delegate:"委派工作脑",
+  created:"创建主脑", message:"收到用户消息", reserved:"等待任务投递", assigned:"收到任务与输入", inference:"调用模型", delegate:"委派工作脑",
   wait:"等待报告", notified:"收到工作脑通知", inspect:"只读查阅", read:"读取本脑记录", report:"发布报告",
   gap:"材料不足", reply:"回复用户", focus:"展开探索", summarize:"归纳发现",
   paused:"已暂停", pause:"暂停", resume:"恢复", freeze:"暂停全部", thaw:"恢复全部", stopped:"已终止",
@@ -184,7 +184,8 @@ async function inspect() {
       context.paths.forEach(address => content.append(link(brain,address)))
       content.append(element("h3","实际输入"),element("pre",JSON.stringify(context.context,null,2)))
     } else {
-      content.append(element("p","该事件没有发起模型调用。"),link(brain,"/prompt/instruction"))
+      content.append(element("p","该事件没有发起模型调用。"))
+      if (current().keys.includes("/prompt/instruction")) content.append(link(brain,"/prompt/instruction"))
     }
   } else {
     const value = path === eventPath(event) ? event : await read(path)

@@ -12,7 +12,7 @@ from unittest.mock import patch
 import kvspace
 
 from agent_loop import Project, ROLE
-from memory import key, lock_project, parse_signature
+from memory import XVALUE_HEADER, key, lock_project, parse_signature
 from model import Configuration, Model
 from server import serve
 
@@ -117,10 +117,16 @@ class Run(unittest.TestCase):
         reply = snapshot["conversation"][-1]
         self.assertEqual(reply["outputs"], {"正文":"秦雾看见灯灭了。"})
         self.assertEqual({source.split(":")[0] for source in reply["sources"]}, {"1","3"})
-        self.assertEqual(project.brains[1].state["task"]["providers"], {"人物/":2})
+        self.assertEqual(project.principal.read(key("delegations", 1))["task"]["providers"], {"人物/":2})
+        self.assertEqual(snapshot["brains"][1]["state"]["task"]["providers"], {"人物/":2})
         self.assertEqual(project.brains[1].argument(key("arguments", 1) + "/人物/"), people)
         self.assertEqual(project.brains[2].space.get(key("results", 1) + "/人物/守塔人/姓名")[16:22], "秦雾".encode())
         for worker in project.workers():
+            self.assertNotIn("providers", worker.state["task"])
+            self.assertNotIn("providers", worker.read("/prompt" + key("goals", 1) + "/task"))
+            assignment, = [event for event in worker.events if event["action"] == "assigned"]
+            self.assertEqual(assignment["changes"]["mode"], "ready")
+            self.assertCountEqual(assignment["keys"], worker.entries("/prompt/") + worker.entries("/arguments/"))
             self.assertIsNone(worker.space.get(key("conversation", 1)))
             self.assertEqual(project.value(project.principal, f"{worker.number}:" + ROLE), worker.read(ROLE))
             for path in ("0:" + ROLE, "2:" + ROLE, key("conversation", 1)):
@@ -128,6 +134,32 @@ class Run(unittest.TestCase):
                     project.value(worker, path)
         with self.assertRaises(BlockingIOError):
             lock_project(self.root)
+
+    def test_assignment_copies_only_declared_values_before_execution(self):
+        project = self.open(lambda instruction, context: plan("rwfunc 交付(章节/) -> (成稿)",
+                            ("rwfunc 修订(要求) -> (inplace 章节/)", "修订章节"), 要求="保留原文", 备注="仅主脑"))
+        self.send("freeze")
+        body = "第一行\x00第二行\n".encode()
+        attributes = b"\x01\x0b\x00string/utf8\x03\x04\x00book"
+        record = XVALUE_HEADER.pack(len(body), len(attributes), 0) + body + attributes
+        source = key("results", 1) + "/章节/"
+        self.send("message", text="写序章")
+        project.principal.commit("reply", {source + "卷一/序章":record}, mode="completed", results={"章节/":source})
+        self.send("message", text="保留原文。备注仅主脑。")
+        self.send("step")
+        self.settled()
+        worker = project.brains[1]
+        destination = key("arguments", 2) + "/章节/卷一/序章"
+        requirement = key("arguments", 2) + "/要求"
+        self.assertCountEqual(worker.entries("/arguments/"), [destination, requirement])
+        self.assertEqual(worker.space.get(destination), record)
+        self.assertEqual(worker.space.get(requirement), project.principal.space.get(requirement))
+        self.assertIsNone(worker.space.get(key("arguments", 2) + "/备注"))
+        self.assertIsNone(worker.space.get(source + "卷一/序章"))
+        self.assertFalse(worker.entries("/turns/"))
+        with patch.object(project.principal, "read", side_effect=AssertionError("上行读取")):
+            context = project.prepare(worker)["context"]
+        self.assertEqual(context["materials"], {"要求":"保留原文", "章节/":[dict(path="卷一/序章", text=body.decode())]})
 
     def test_invalid_graph_never_delivers(self):
         invalid = [
@@ -247,6 +279,8 @@ class Run(unittest.TestCase):
         snapshot = self.settled()
         self.assertEqual([brain["state"]["mode"] for brain in snapshot["brains"]], ["blocked","stopped","blocked","completed"])
         self.assertIn("乙", snapshot["conversation"][-1]["text"])
+        self.assertFalse(self.project.brains[2].published)
+        self.assertFalse(any(event["action"] == "assigned" for event in self.project.brains[2].events))
         self.assertFalse(self.project.principal.entries("/results/"))
 
     def test_pause_discards_late_plan_and_step_runs_once(self):
@@ -273,7 +307,10 @@ class Run(unittest.TestCase):
     def test_restart_waits_for_missing_input_once(self):
         def choose(instruction, context):
             if context["actions"] == ["plan"]:
-                return reviews()
+                return plan("rwfunc 交付(汇总) -> (答复)", ("rwfunc 初审() -> (甲)", "one"),
+                            ("rwfunc 复审() -> (乙)", "two"), ("rwfunc 合并(甲, 乙) -> (汇总)", "合并"))
+            if context["goal"] == "合并":
+                self.assertEqual(context["materials"], {"甲":"one", "乙":"two"})
             return publish(context, context["goal"])
         with patch.object(Model, "complete", Script(choose).complete):
             self.project = Project(self.root)
@@ -283,6 +320,8 @@ class Run(unittest.TestCase):
             self.settled()
             self.send("step", 2)
             self.settled()
+            self.assertFalse(self.project.brains[3].published)
+            self.send("pause", 3)
             self.project.brains[1].commit("inference", mode="running", ticket=3)
             self.project.close()
             self.project = Project(self.root)
@@ -290,12 +329,17 @@ class Run(unittest.TestCase):
             self.send("thaw")
             self.assertFalse(self.project.running)
             self.assertEqual(self.project.brains[1].state["mode"], "interrupted")
+            self.assertFalse(self.project.brains[3].published)
             self.send("resume", 1)
+            self.settled()
+            self.assertTrue(self.project.brains[3].state["paused"])
+            self.assertEqual(self.project.brains[3].state["mode"], "ready")
+            self.send("resume", 3)
             snapshot = self.settled()
             self.assertEqual(snapshot["conversation"][-1]["outputs"], {"答复":"request"})
-            self.assertEqual([event["brain"] for event in snapshot["events"] if event["action"] == "assigned"], [1,2])
-            self.assertEqual([event["brain"] for event in snapshot["events"] if event["action"] == "report"], [2,1])
-            self.assertEqual(snapshot["brains"][0]["state"]["task"]["providers"], {"甲":1,"乙":2})
+            self.assertEqual([event["brain"] for event in snapshot["events"] if event["action"] == "assigned"], [1,2,3])
+            self.assertEqual([event["brain"] for event in snapshot["events"] if event["action"] == "report"], [2,1,3])
+            self.assertEqual(snapshot["brains"][0]["state"]["task"]["providers"], {"汇总":3})
 
     def test_replaced_goal_and_command_replay(self):
         def choose(instruction, context):

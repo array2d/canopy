@@ -9,6 +9,15 @@ from pathlib import Path
 import kvspace
 
 
+XVALUE_HEADER = struct.Struct("<QHB5x")
+
+
+def unpack_value(record):
+    body_length, attribute_length, storage = XVALUE_HEADER.unpack_from(record)
+    end = XVALUE_HEADER.size + body_length
+    return record[XVALUE_HEADER.size:end], record[end:end + attribute_length], storage
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -99,36 +108,41 @@ class Brain:
             record = self.space.get(key("events", len(self.events) + 1))
             if record is None:
                 break
-            self.index(self.decode(record))
+            self.index(json.loads(unpack_value(record)[0]))
         for path in self.published:
             self.read(path)
 
-    @staticmethod
-    def decode(record):
-        length = struct.unpack_from("<Q", record)[0]
-        return json.loads(record[16:16 + length])
+    def record(self, path):
+        require(path in self.published, "Unpublished key")
+        return self.space.get(path)
 
     def read(self, path):
-        require(path in self.published, "Unpublished key")
-        record = self.space.get(path)
+        body = unpack_value(self.record(path))[0]
         if path.startswith(("/arguments/", "/results/")):
-            length = struct.unpack_from("<Q", record)[0]
-            return record[16:16 + length].decode()
-        return self.decode(record)
+            return body.decode()
+        return json.loads(body)
+
+    def argument_paths(self, path):
+        if not path.endswith("/"):
+            return [path]
+        entries = self.entries(path)
+        require(entries, f"引用的目录为空或不存在 {path}")
+        return entries
+
+    def copy_argument(self, source, destination):
+        return {destination + path[len(source):]: self.record(path) for path in self.argument_paths(source)}
 
     def argument(self, path):
         if not path.endswith("/"):
             return self.read(path)
-        entries = self.entries(path)
-        require(entries, f"引用的目录为空或不存在 {path}")
-        return [dict(path=entry[len(path):], text=self.read(entry)) for entry in entries]
+        return [dict(path=entry[len(path):], text=self.read(entry)) for entry in self.argument_paths(path)]
 
     def source_paths(self, sources):
         inputs = self.state["task"]["inputs"]
         result = []
         for source in sources:
             path = inputs.get(source, source)
-            result.extend(self.entries(path) if path.endswith("/") else [path])
+            result.extend(self.argument_paths(path))
         return result
 
     def expand(self, item):
@@ -144,6 +158,9 @@ class Brain:
             self.published[path] = event["sequence"]
 
     def write(self, path, value):
+        if type(value) is bytes:
+            self.space.set(path, *unpack_value(value))
+            return
         text = value if path.startswith(("/arguments/", "/results/")) else encode(value)
         self.space.set(path, text.encode(), struct.pack("<BH", 1, 11) + b"string/utf8")
 
