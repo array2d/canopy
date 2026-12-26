@@ -24,27 +24,24 @@ def references(paths, minimum=0):
 
 
 def response_schema(context):
+    text = dict(type="string", minLength=1)
+    if context["actions"] == ["plan"]:
+        workers = dict(type="array", items=record(signature=text, text=text), maxItems=MAXIMUM_WORKERS)
+        materials = dict(type="array", items=record(name=text, text=text), maxItems=8)
+        return record(decision=record(action=dict(type="string", enum=["plan"]), materials=materials,
+                                      workers=workers, final=text))
     materials = list(context["materials"])
     visible = materials + list(context["observations"])
     alternatives = []
     for name in context["actions"]:
         action = dict(type="string", enum=[name])
-        text = dict(type="string", minLength=1)
-        if name == "delegate":
-            task = record(name=text, text=text, sources=references(materials),
-                          writes=dict(type="array", items=text, minItems=1, maxItems=8))
-            alternatives.append(record(action=action, assignments=dict(type="array", items=task,
-                                       minItems=1, maxItems=context["slots"])))
-        elif name == "wait" or name == "inspect" and context["unread"]:
-            alternatives.append(record(action=action))
-        elif name in ("inspect", "read"):
+        if name in ("inspect", "read"):
             choices = context["inspectable"] if name == "inspect" else context["readable"]
             alternatives.append(record(action=action, sources=references(choices, 1)))
         elif name in ("reply", "report"):
             directory = dict(type="array", items=record(path=text, text=text), minItems=1)
             outputs = record(**{item: directory if item.endswith("/") else text for item in context["writes"]})
-            choices = context["evidence"] if name == "reply" else visible
-            alternatives.append(record(action=action, outputs=outputs, sources=references(choices, int(bool(choices)))))
+            alternatives.append(record(action=action, outputs=outputs, sources=references(visible, int(bool(visible)))))
         else:
             alternatives.append(record(action=action, text=text, sources=references(visible)))
     return record(decision=dict(anyOf=alternatives))
@@ -75,6 +72,7 @@ class Model:
         messages = [dict(role="system", content=instruction), dict(role="user", content=encode(context))]
         require(len(encode(messages).encode()) < 7200, "Context exceeds the input budget")
         schema = response_schema(context)
+        output_limit = 2048 if context["actions"] == ["plan"] else 768
         protocol = self.identity["format"]
         headers = {"Content-Type": "application/json"}
         if protocol == "openai":
@@ -82,13 +80,13 @@ class Model:
                 headers["Authorization"] = "Bearer " + self.secret
             output = dict(type="json_schema", json_schema=dict(name="canopy_action", strict=True, schema=schema))
             request = dict(model=self.identity["model"], messages=messages, response_format=output,
-                           max_tokens=768, temperature=0)
+                           max_tokens=output_limit, temperature=0)
         else:
             headers["anthropic-version"] = "2023-06-01"
             if self.secret:
                 headers["x-api-key"] = self.secret
             tool = dict(name="canopy_action", description="提交本轮所选的唯一动作", input_schema=schema)
-            request = dict(model=self.identity["model"], system=instruction, messages=messages[1:], max_tokens=768,
+            request = dict(model=self.identity["model"], system=instruction, messages=messages[1:], max_tokens=output_limit,
                            tools=[tool], tool_choice=dict(type="tool", name=tool["name"], disable_parallel_tool_use=True))
         connection = http.client.HTTPSConnection if self.address.scheme == "https" else http.client.HTTPConnection
         started = time.monotonic_ns()
@@ -113,7 +111,7 @@ class Model:
 
     def test(self):
         context = dict(actions=["reply"], goal="回复 OK", signature="rwfunc 测试() -> (答复)", writes=["答复"],
-                       materials={}, observations={}, evidence=[])
+                       materials={}, observations={})
         decision, usage = self.complete("只提交一个 reply 动作，outputs 的答复填 OK，sources 为空数组。", context)
         require(decision["action"] == "reply" and decision["outputs"]["答复"].strip() and decision["sources"] == [],
                 "模型没有返回有效的 reply 动作")

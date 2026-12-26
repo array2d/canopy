@@ -5,7 +5,8 @@ const labels = {
   gap:"材料不足", reply:"回复用户", focus:"展开探索", summarize:"归纳发现",
   paused:"已暂停", pause:"暂停", resume:"恢复", freeze:"暂停全部", thaw:"恢复全部", stopped:"已终止",
   cancelled:"已关闭", discarded:"丢弃迟到结果", revoked:"撤销提交", interrupted:"调用中断", exhausted:"预算用尽",
-  idle:"待命", ready:"就绪", waiting:"等待报告", running:"推理中", completed:"已完成"
+  plan:"生成任务计划", bound:"输入已就绪", blocked:"上游未交付",
+  idle:"待命", ready:"就绪", waiting:"等待上游", running:"推理中", completed:"已完成"
 }
 const brainName = number => number ? "工作脑 " + number : "主脑"
 const element = (tag, text = "", style = "") => {
@@ -41,7 +42,11 @@ let pending = false
 let generation = 0
 const active = brain => ["ready","running","waiting","interrupted"].includes(brain.state.mode)
 const frozen = () => snapshot.brains[0].state.frozen
-const status = brain => active(brain) && (frozen() || brain.state.paused) ? labels.paused : labels[brain.state.mode]
+function status(brain) {
+  if (active(brain) && (frozen() || brain.state.paused)) return labels.paused
+  if (!brain.number && brain.state.mode === "running" && !brain.state.task) return "正在拆分任务"
+  return labels[brain.state.mode]
+}
 const current = () => snapshot.brains[selected.brain]
 const latest = number => snapshot.events.findLast(event => event.brain === number)
 const eventPath = event => "/events/@int64:" + event.sequence
@@ -162,7 +167,7 @@ async function inspect() {
   if (permissions) {
     const access = target === brain ? "可读，本脑只能通过动作追加记录" : brain ? "拒绝读取，工作脑仅持有本地副本" : "只读，不能修改对方记录"
     area.replaceChildren(element("h3",brainName(brain) + " → " + brainName(target)),element("code",access),
-      element("h3","允许的动作"),element("p",brain ? "读取本地材料、展开探索、归纳、发布报告或缺口。" : "读取本地材料、探索、委派、查阅工作脑、等待和答复用户。"),
+      element("h3","允许的动作"),element("p",brain ? "读取本地材料、展开探索、归纳、发布报告或缺口。" : "生成签名、读取材料、探索、查阅工作脑和答复用户。"),
       element("h3","用户对话"),element("p",brain ? "不可用" : "唯一入口"))
     return
   }
@@ -172,9 +177,9 @@ async function inspect() {
   heading.append(element("strong",brainName(brain) + " · " + labels[event.action]),element("small","事件 " + event.sequence))
   content.append(heading)
   if (prompts) {
-    const requestPath = event.keys.find(value=>value.endsWith("/context") || value.endsWith("/action"))
+    const requestPath = event.keys.find(value=>/\/(context|action|rejected)$/.test(value))
     if (requestPath) {
-      const context = await read(requestPath.replace(/action$/,"context"))
+      const context = await read(requestPath.replace(/(action|rejected)$/,"context"))
       content.append(element("h3","本轮指令"),element("p",context.instruction))
       context.paths.forEach(address => content.append(link(brain,address)))
       content.append(element("h3","实际输入"),element("pre",JSON.stringify(context.context,null,2)))
@@ -197,7 +202,7 @@ async function inspect() {
       content.append(element("h3","引用来源"))
       value.sources.forEach(source => content.append(referenceLink(brain,source)))
     }
-    const additional = value.inputs?.filter(source=>!value.sources.includes(source))
+    const additional = Array.isArray(value.inputs) && value.inputs.filter(source=>!value.sources.includes(source))
     if (additional?.length) {
       content.append(element("h3","本轮可见材料"))
       additional.forEach(source => content.append(referenceLink(brain,source)))
@@ -233,7 +238,7 @@ function render() {
 function update(value) {
   find("health").textContent = "已连接"
   find("health").className = ""
-  find("send").disabled = pending || !prepared
+  find("send").disabled = pending
   if (snapshot && snapshot.events.length === value.events.length && snapshot.running.join() === value.running.join()
       && JSON.stringify(snapshot.models) === JSON.stringify(value.models)) return
   const first = !snapshot
@@ -252,8 +257,6 @@ async function command(action,number,fields={}) {
     const value=await request("/command",{action,number,revision:snapshot.revision,command:crypto.randomUUID(),...fields})
     if (action==="message") {
       find("composer").reset()
-      find("bindings").replaceChildren()
-      prepareSignature()
       find("reportScope").value="current"
       tracking=true
       prompts=false
@@ -263,7 +266,7 @@ async function command(action,number,fields={}) {
     notice(error.message)
   } finally {
     pending=false
-    find("send").disabled=!prepared
+    find("send").disabled=false
     find("freeze").disabled=false
   }
 }
@@ -299,119 +302,15 @@ function showDelivery(parent,item,number) {
     }
   }
 }
-function availableSources(directory) {
-  const choices = new Map()
-  for (const path of snapshot.brains[0].keys) {
-    const parts = path.match(/^\/(arguments|results)\/@int64:(\d+)\/(.+)$/)
-    if (!parts) continue
-    const [,kind,goal,key] = parts
-    const title = "任务 " + goal + (kind === "results" ? " · 产出 · " : " · 输入 · ")
-    if (!directory) choices.set(path,title+key)
-    else {
-      const segments = key.split("/")
-      for (let depth=1;depth<segments.length;depth++) {
-        const prefix = segments.slice(0,depth).join("/") + "/"
-        choices.set("/" + kind + "/@int64:" + goal + "/" + prefix,title+prefix)
-      }
-    }
-  }
-  return [...choices].reverse()
+function example(text) {
+  find("message").value = text
+  find("message").focus()
 }
-function inputField(name,value="") {
-  const text = element("textarea")
-  text.rows = 2
-  text.value = value
-  text.placeholder = "填写" + name
-  text.setAttribute("aria-label",name)
-  return text
-}
-function binding(name,inplace,initial) {
-  const group = element("div","","binding")
-  group.dataset.name = name
-  const directory = name.endsWith("/")
-  const line = element("div","","line")
-  const choice = element("select")
-  choice.setAttribute("aria-label",name + " 来源")
-  choice.add(new Option("手动填写",""))
-  for (const [path,label] of availableSources(directory)) choice.add(new Option(label,path))
-  const body = element("div")
-  choice.onchange = ()=>{body.hidden=Boolean(choice.value)}
-  line.append(element("strong",(inplace ? "inplace · " : "读参 · ") + name),choice)
-  group.append(line,body)
-  if (directory) {
-    const rows = element("div")
-    function add(entry={}) {
-      const row = element("div","","directoryEntry")
-      const path = element("input")
-      path.placeholder = "相对子路径"
-      path.setAttribute("aria-label",name+" 子路径")
-      path.value = entry.path || ""
-      const remove = button("移除",()=>row.remove(),"plain")
-      remove.type = "button"
-      row.append(path,inputField(name+" 内容",entry.text),remove)
-      rows.append(row)
-    }
-    const append = button("＋ 添加子路径",()=>add(),"plain")
-    append.type = "button"
-    body.append(rows,append)
-    for (const entry of initial || [{}]) add(entry)
-    group.value = ()=>choice.value ? {source:choice.value} : [...rows.children].map(row=>({
-      path:row.querySelector("input").value.trim(),text:row.querySelector("textarea").value
-    }))
-  } else {
-    const text = inputField(name,initial)
-    body.append(text)
-    group.value = ()=>choice.value ? {source:choice.value} : text.value
-  }
-  return group
-}
-let prepared = false
-let definitionNumber = 0
-async function prepareSignature(example) {
-  const order = ++definitionNumber
-  prepared = false
-  find("send").disabled = true
-  const hint = find("signatureHint")
-  const area = find("bindings")
-  try {
-    const task = await request("/signature",{signature:find("signature").value})
-    if (order !== definitionNumber) return
-    const previous = new Map([...area.children].map(row=>[row.dataset.name,row]))
-    area.replaceChildren(...[...task.reads,...task.inplace].map(name=>{
-      const inplace = task.inplace.includes(name)
-      const existing = previous.get(name)
-      if (!example && existing) {
-        existing.querySelector("strong").textContent = (inplace ? "inplace · " : "读参 · ") + name
-        return existing
-      }
-      return binding(name,inplace,example?.[name])
-    }))
-    hint.textContent = "写参 · " + task.writes.join("、") + "　·　目录以 / 结尾，原地读写用 inplace"
-    hint.className = "muted"
-    prepared = true
-    find("send").disabled = pending || !snapshot
-  } catch (error) {
-    if (order !== definitionNumber) return
-    hint.textContent = error.message
-    hint.className = "danger"
-  }
-}
-find("signature").oninput = ()=>prepareSignature()
-find("example").onclick=()=>{
-  find("signature").value="rwfunc 评估替换(正确性记录, 计时记录) -> (结论)"
-  find("message").value="请先分别委派两个工作脑，一个核对正确性，另一个核对默认加速比。拿到两份报告后判断能否替换默认实现。要求前向和梯度均通过，相对默认配置至少加速 1.10 倍。请引用两份报告。"
-  prepareSignature({正确性记录:"前向通过，梯度通过。",计时记录:"默认配置 100 微秒，候选 96 微秒，相对默认配置加速比 1.04167 倍。"})
-}
-find("novel").onclick=()=>{
-  find("signature").value="rwfunc 续写章节(人物/, 时间线) -> (正文, 伏笔/)"
-  find("message").value="直接 reply，无需委派。为小说续写一段正文。伏笔/ 必须有两条独立记录，分别是铜钥匙和灯塔/明信片，只写简短线索。"
-  prepareSignature({"人物/":[{path:"秦雾",text:"女，天生失聪，在旧渡口等弟弟。"},{path:"秦川",text:"秦雾的弟弟，失踪七年。"}],时间线:"凌晨四点十七分停电。秦雾用刻着37的铜钥匙打开铁柜，发现一张灯塔明信片。"})
-}
-find("composer").onsubmit=event=>{
+find("example").onclick = ()=>example("一批货物颜色为蓝色，数量是 17 件。分别独立核对颜色和数量，再合并两项结果写一句验收结论。")
+find("novel").onclick = ()=>example("小说《退潮日》里，守塔人秦雾天生失聪，凌晨三点灯塔熄灭，三点零五分海面出现蓝光。请分别整理人物设定和时间线，再结合这两份材料写一段一百字以内的开篇。")
+find("composer").onsubmit = event=>{
   event.preventDefault()
-  if (!prepared) return
-  const bindings = Object.fromEntries([...find("bindings").children].map(row=>[row.dataset.name,row.value()]))
-  command("message",0,{text:find("message").value.trim(),signature:find("signature").value,bindings})
+  command("message",0,{text:find("message").value.trim()})
 }
 
 const protocols = {
@@ -642,7 +541,6 @@ function showConversation() {
     const user = item.role === "user"
     const row = element("article","",user ? "question" : "answer")
     row.append(element("strong",user ? "你" : "主脑"))
-    if (user && item.task) row.append(element("code",item.task.signature))
     showDelivery(row,item,0)
     if (item.sources?.length) {
       const references = element("div","","line")
@@ -653,11 +551,22 @@ function showConversation() {
   }))
   if (!snapshot.conversation.length) {
     const welcome = element("div","","empty")
-    welcome.append(element("strong","想让主脑做什么？"),element("p","直接提问，或试试小说示例。历史材料需要显式绑定为读参。"))
+    welcome.append(element("strong","想让主脑做什么？"),element("p","说说你的目标和已有材料，主脑会安排可同时进行的工作，再汇总成果。"))
     messages.append(welcome)
   }
   const last = messages.lastElementChild
   messages.scrollTop += last.getBoundingClientRect().top - messages.getBoundingClientRect().top - 16
+}
+function showTask(parent,brain) {
+  const task = brain.state.task
+  if (!task) return
+  const providers = new Set(Object.values(task.providers || {}))
+  const row = element("div","","dependencies")
+  if (!providers.size) row.append(element("small",brain.number ? "独立任务" : "主脑直接完成"))
+  for (const number of providers) {
+    row.append(number ? button("依赖 " + brainName(number) + " ↗",()=>openReport(number),"plain") : element("small","主脑提供材料"))
+  }
+  parent.append(row,element("code",task.signature))
 }
 function workerReport(worker) {
   const card = element("article")
@@ -669,8 +578,9 @@ function workerReport(worker) {
   if (find("reportScope").value === "all") heading.append(element("small","目标 " + worker.state.goal))
   heading.append(button("运行详情 ↗",()=>details(worker.number),"plain"))
   card.append(heading,element("div",worker.mission,"muted"))
-  if (worker.state.task) card.append(element("code",worker.state.task.signature))
+  showTask(card,worker)
   if (worker.state.error) card.append(element("p",worker.state.error,"danger"))
+  if (worker.state.mode === "interrupted") card.append(button("恢复此脑",()=>command("resume",worker.number)))
   if (worker.report) {
     showDelivery(card,worker.report,worker.number)
     if (worker.report.sources.length) {
@@ -697,7 +607,16 @@ function showReports() {
   const workers = snapshot.brains.slice(1).filter(worker=>all || worker.state.goal === snapshot.brains[0].state.goal)
   workers.sort((left,right)=>right.state.goal-left.state.goal)
   reports.replaceChildren(...workers.map(workerReport))
-  if (!workers.length) reports.append(element("div","主脑委派任务后，工作脑的报告和引用依据会显示在这里。","empty"))
+  const principal = snapshot.brains[0]
+  if (!all && principal.state.task?.providers) {
+    const delivery = element("article","","delivery")
+    const heading = element("div","","line")
+    heading.append(element("strong","主脑交付"),element("span",status(principal),"badge"))
+    delivery.append(heading)
+    showTask(delivery,principal)
+    reports.append(delivery)
+  }
+  if (!reports.childElementCount) reports.append(element("div","主脑拆分任务后，这里会显示每份成果和它依赖的材料。","empty"))
 }
 function showOutputs(principal) {
   find("conversationState").textContent = frozen() ? "全局暂停" : status(principal)
@@ -705,7 +624,9 @@ function showOutputs(principal) {
   const activity = find("activity")
   activity.replaceChildren()
   if (active(principal)) {
-    activity.append(element("span",principal.state.error || status(principal),principal.state.error ? "danger" : "muted"))
+    const running = snapshot.brains.slice(1).filter(brain=>brain.state.mode === "running").length
+    const progress = running > 1 ? running + " 个工作脑正在并行执行" : status(principal)
+    activity.append(element("span",principal.state.error || progress,principal.state.error ? "danger" : "muted"))
     if (principal.state.paused) activity.append(button("恢复主脑",()=>command("resume",0)))
     activity.append(button("运行详情 ↗",()=>details(0),"plain"))
   }
@@ -713,5 +634,4 @@ function showOutputs(principal) {
   showReports()
 }
 find("reportScope").onchange = showReports
-prepareSignature()
 poll()

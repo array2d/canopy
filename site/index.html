@@ -21,11 +21,8 @@
     <div id="messages" aria-live="polite"></div>
     <div id="activity"></div>
     <form id="composer">
-      <div class="line"><label for="signature">任务签名</label><button type="button" id="example">双脑示例</button><button type="button" id="novel">小说示例</button></div>
-      <input id="signature" spellcheck="false" autocomplete="off" value="rwfunc 回答() -> (答复)" required>
-      <div id="signatureHint" class="muted"></div>
-      <div id="bindings"></div>
-      <textarea id="message" rows="2" placeholder="描述本次任务，只使用绑定的材料…" aria-label="发给主脑" required></textarea>
+      <div class="line"><label for="message">你的需求</label><button type="button" id="example">验收示例</button><button type="button" id="novel">小说示例</button></div>
+      <textarea id="message" rows="3" placeholder="描述想要的成果，主脑会自行拆分任务…" required></textarea>
       <div class="line"><span id="warning"></span><button class="solid" id="send" disabled>发送给主脑 ↑</button></div>
     </form>
   </section>

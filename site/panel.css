@@ -82,7 +82,7 @@ textarea{width:100%;resize:vertical;display:block;padding:10px 12px}
 #messages .question p{margin:2px 0;font-size:15px}
 #messages .line{margin-top:16px}
 .citation{border:0;color:var(--teal);background:var(--mint);border-radius:18px;padding:5px 12px}
-#composer{border-top:1px solid var(--edge);padding:16px 20px}
+#composer{border-top:1px solid var(--edge);padding:16px 20px;display:grid;gap:8px}
 #composer textarea{border-color:var(--edge);line-height:1.65}
 #activity:not(:empty){display:flex;align-items:center;gap:12px;padding:12px 22px}
 .empty{max-width:340px;text-align:center;margin:clamp(42px,18vh,180px) auto 0;color:var(--soft);padding:0 24px}
@@ -132,22 +132,11 @@ button.plain{padding:4px 0;border:0;background:none;color:var(--soft);font-size:
 @media(max-width:1050px){.settings{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.settings section:first-child{grid-column:1/-1}#profiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr))}nav{gap:14px}header{gap:18px}#model{max-width:18vw}}
 @media(max-width:850px){#outputs{grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);height:calc(100dvh - 132px);gap:10px}#reports{padding:0 14px}#messages{padding:18px 16px}#outputs h2{min-height:54px;padding:0 16px}#composer{padding:12px}header{flex-wrap:wrap;padding:8px 14px 0;gap:6px}nav{order:3;width:100%;justify-content:space-between;gap:0}nav button{height:42px;padding:0 3px}#model{max-width:40vw}.panels{min-height:auto}}
 @media(max-width:720px){#outputs{height:auto;grid-template-columns:1fr}#messages{flex:auto;max-height:55vh}#reports{overflow:visible}.empty{margin:34px auto}.settings{grid-template-columns:minmax(0,1fr)}.settings input,.settings select{font-size:16px!important}.fields,#assignments{padding:15px}.settings{gap:9px}#messages article,#reports p{font-size:15px}#messages .question{max-width:96%}#profiles{grid-template-columns:1fr}.connection{flex-wrap:nowrap}}
-#composer{display:flex;flex-direction:column;gap:8px;min-width:0;max-height:76%;overflow:auto;scrollbar-width:thin}
-#composer>:not(#bindings){flex-shrink:0}
+.dependencies{display:flex;align-items:center;gap:4px 12px;flex-wrap:wrap;margin-top:8px}
+#reports .delivery strong{color:var(--violet)}
+.dependencies button.plain{color:var(--teal)}
 #composer label{font-weight:600;margin-right:auto}
 #composer .line button:not(.solid){padding:4px 9px;font-size:12px}
-#signature{width:100%;min-width:0;font:13px/1.6 var(--mono);color:var(--teal);background:var(--page)}
-#signatureHint{font-size:12px}
-#bindings:empty{display:none}
-#bindings{display:grid;gap:8px;overflow:auto;min-height:90px;scrollbar-width:thin;align-content:start}
-.binding{background:var(--page);border-radius:8px;padding:10px;min-width:0}
-.binding .line{justify-content:space-between;gap:6px;font-size:13px;margin-bottom:6px}
-.binding select{min-width:0;max-width:65%;padding:4px 8px;font-size:12px}
-.directoryEntry{display:grid;grid-template-columns:28% minmax(0,1fr) auto;gap:7px;align-items:center;margin-top:6px}
-.directoryEntry input{width:100%;min-width:0}
-#composer .binding textarea{line-height:1.4;padding:6px 8px;font-size:13px}
 #messages .resultName strong,#reports .resultName strong{color:var(--teal);font-size:13px}
 .resultName{margin-top:10px;justify-content:space-between;border-bottom:1px solid var(--edge)}
-#messages .question code{padding:0;line-height:1.5;margin:4px 0}
 #messages .answer p{margin:6px 0}
-@media(max-width:720px){#composer{max-height:none}#signature{font-size:14px}.directoryEntry{grid-template-columns:1fr auto}.directoryEntry textarea{grid-row:2;grid-column:1/-1}}

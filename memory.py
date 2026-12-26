@@ -43,6 +43,7 @@ def task_signature(name, reads, writes, inplace):
 
 
 def parse_signature(signature):
+    require(type(signature) is str, "任务签名必须是文本")
     match = re.fullmatch(r"rwfunc\s+(\w+)\s*\(([^()]*)\)\s*->\s*\(([^()]*)\)", signature.strip())
     require(match, "签名格式为 rwfunc 函数名(读参, 目录/) -> (写参, inplace 进度)")
     name, left, right = match.groups()

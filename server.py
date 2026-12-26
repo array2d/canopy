@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import kvspace
 
 from agent_loop import Project
-from memory import encode, parse_signature, require
+from memory import encode, require
 from model import Model
 
 
@@ -56,9 +56,7 @@ class Panel(BaseHTTPRequestHandler):
                 size = int(self.headers["Content-Length"])
                 require(0 < size <= (65536 if location.path == "/configuration" else 16384), "Request too large")
                 data = json.loads(self.rfile.read(size))
-            if write and location.path == "/signature":
-                result = parse_signature(data["signature"])
-            elif location.path == "/configuration":
+            if location.path == "/configuration":
                 result = project.configure(data) if write else project.configuration.public()
             elif write and location.path == "/test-model":
                 model = Model(data["name"], project.configuration.resolve(data["settings"]))

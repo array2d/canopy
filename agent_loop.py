@@ -1,9 +1,10 @@
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
-from memory import Brain, key, leaves, lock_project, parse_signature, require, task_signature
+from memory import Brain, identifier, key, leaves, lock_project, parse_signature, require
 from model import Configuration, MAXIMUM_WORKERS
 
 
@@ -17,33 +18,57 @@ def goal_path(goal):
 
 
 def initial(goal, limit, task):
-    return dict(goal=goal, focus=goal_path(goal), mode="ready", paused=False, ticket=None,
-                remaining=limit, observations=[], task=task, error="")
+    return dict(goal=goal, focus=goal_path(goal), mode="waiting" if task else "ready", paused=False, ticket=None,
+                remaining=limit, observations=[], task=task, error="", rejected=None)
 
 
-def bind(brain, goal, task, bindings):
-    names = task["reads"] + task["inplace"]
-    require(type(bindings) is dict and bindings.keys() == set(names), "请逐一绑定读参和 inplace 写参的初值")
-    inputs = {}
-    values = {}
-    for name in names:
-        value = bindings[name]
-        path = key("arguments", goal) + "/" + name
-        if type(value) is dict:
-            require(value.keys() == {"source"} and type(value["source"]) is str, "请指定参数来源")
-            path = value["source"]
-            require(path.startswith(("/arguments/@int64:", "/results/@int64:")) and path.rstrip("/").count("/") >= 3
-                    and path.endswith("/") == name.endswith("/"), "仅能绑定本项目同类的已有输入或产出")
-            brain.argument(path)
-        else:
-            values.update(leaves(path, value))
-        require(all(path != other and not (path.endswith("/") and other.startswith(path))
-                    and not (other.endswith("/") and path.startswith(other)) for other in inputs.values()),
-                "同一输入只能绑定一次，目录与子路径不能重叠")
-        inputs[name] = path
-    bound = dict(task, inputs=inputs)
-    values[goal_path(goal) + "/task"] = bound
-    return bound, values
+def compile_plan(proposal, first, goal, history, text):
+    require(proposal.keys() == {"action", "materials", "workers", "final"} and type(proposal["workers"]) is list
+            and len(proposal["workers"]) <= MAXIMUM_WORKERS, "计划需要工作脑列表和主脑交付签名")
+    require(type(proposal["materials"]) is list and len(proposal["materials"]) <= 8, "最多提取八份原文材料")
+    materials = {}
+    for item in proposal["materials"]:
+        require(type(item) is dict and item.keys() == {"name", "text"} and identifier(item["name"])
+                and item["name"] not in materials, "原文材料需要唯一的参数名")
+        excerpt = item["text"]
+        require(type(excerpt) is str and excerpt.strip() and excerpt in text, f'{item["name"]} 必须逐字摘录用户原文')
+        materials[item["name"]] = excerpt
+    roots = history | {name: key("arguments", goal) + "/" + name for name in materials}
+    tasks = {}
+    for number, worker in enumerate(proposal["workers"], first):
+        require(type(worker) is dict and worker.keys() == {"signature", "text"} and type(worker["text"]) is str
+                and worker["text"].strip(), "每个工作脑都需要签名和任务书")
+        tasks[number] = parse_signature(worker["signature"])
+    tasks[0] = parse_signature(proposal["final"])
+    producers = {}
+    for number, task in tasks.items():
+        for name in task["writes"]:
+            if name not in task["inplace"]:
+                require(name not in producers and name not in materials, f"重复写参 {name}，修订已有值请用 inplace")
+                producers[name] = number
+    names = {name for task in tasks.values() for name in task["reads"] + task["writes"]} | materials.keys()
+    require(len({name.rstrip("/") for name in names}) == len(names), "同名参数不能同时是文本和目录")
+    dependencies = {}
+    for number, task in tasks.items():
+        names = task["reads"] + task["inplace"]
+        task["providers"] = {}
+        task["inputs"] = {name: key("arguments", goal) + "/" + name for name in names}
+        for name in names:
+            require(name in producers or name in roots, f"读参 {name} 没有来源。把取自 goal 的输入逐字摘录到 materials，或从签名中删除无来源读参。重新提交完整计划。")
+            require(producers.get(name) != 0, f"工作脑不能依赖主脑最终产出 {name}")
+            source = producers.get(name, 0)
+            task["providers"][name] = source
+            if not number and not source:
+                task["inputs"][name] = roots[name]
+        dependencies[number] = set(task["providers"].values()) - {0}
+        producers.update(dict.fromkeys(task["inplace"], number))
+    try:
+        order = list(TopologicalSorter(dependencies).static_order())
+    except CycleError as error:
+        raise ValueError(f"任务存在循环依赖 {error.args[1]}") from error
+    unused = set(tasks) - {0} - set().union(*dependencies.values())
+    require(not unused, f"主脑交付未使用工作脑 {sorted(unused)} 的产出")
+    return tasks, order, roots, {roots[name]: value for name, value in materials.items()}
 
 
 def reference(brain, path):
@@ -99,25 +124,43 @@ class Project:
         if brain.events:
             return
         goal = assignment["goal"]
-        bindings = {name: self.principal.argument(path) for name, path in assignment["inputs"].items()}
-        task, values = bind(brain, goal, assignment["task"], bindings)
-        values[ROLE] = (PROMPTS / "worker.md").read_text()
-        values[goal_path(goal) + "/instruction"] = assignment["text"]
-        brain.commit("assigned", values, **initial(goal, assignment["limit"], task))
-
-    def unread(self):
-        seen = self.principal.state.get("observations", [])
-        return [reference(brain, path) for brain in self.workers()
-                for path in brain.entries("/reports/") if reference(brain, path) not in seen]
+        task = assignment["task"]
+        values = {ROLE: self.principal.read(goal_path(goal) + "/program"),
+                  goal_path(goal) + "/instruction": assignment["text"], goal_path(goal) + "/task": task}
+        brain.commit("assigned", values, **initial(goal, 6, task))
 
     def reconcile(self):
         principal = self.principal.state
-        for brain in list(self.brains.values())[1:]:
-            if brain.state["mode"] in ACTIVE and (brain.state["goal"] != principal["goal"] or principal["mode"] not in ACTIVE):
+        for brain in self.brains.values():
+            if brain.state["mode"] in ACTIVE and brain.state["goal"] != principal["goal"]:
                 brain.commit("cancelled", mode="stopped", ticket=None)
-        if principal["mode"] == "waiting" and (self.unread() or not any(
-                brain.state["mode"] in ACTIVE for brain in self.workers())):
-            self.principal.commit("notified", mode="ready")
+        if principal["mode"] not in ACTIVE or not principal["task"]:
+            return
+        for number in principal["order"]:
+            brain = self.brains[number]
+            if brain.state["mode"] != "waiting":
+                continue
+            task = brain.state["task"]
+            providers = task["providers"]
+            upstream = {source: self.brains[source].state["mode"] for source in providers.values() if source}
+            if ACTIVE.intersection(upstream.values()):
+                continue
+            missing = [name for name, source in providers.items() if source and upstream[source] != "completed"]
+            if missing:
+                error = "上游未交付 " + "、".join(missing)
+                values = {} if number else {self.next_message(): dict(role="principal", goal=principal["goal"], text=error)}
+                brain.commit("blocked", values, mode="blocked", error=error)
+                continue
+            values = {}
+            for name, source in providers.items():
+                if not source and not number:
+                    continue
+                path = key("results", principal["goal"]) + "/" + name if source else principal["roots"][name]
+                values.update(leaves(task["inputs"][name], self.brains[source].argument(path)))
+            brain.commit("bound", values, mode="ready")
+
+    def next_message(self):
+        return key("conversation", len(self.principal.entries("/conversation/")) + 1)
 
     def configure(self, data):
         with self.lock:
@@ -126,7 +169,7 @@ class Project:
             self.configuration = configuration
             return configuration.public()
 
-    def command(self, action, number, command, revision, *, text="", signature="", bindings=None):
+    def command(self, action, number, command, revision, *, text=""):
         with self.lock:
             controls = [event for brain in self.brains.values() for event in brain.events if event["command"]]
             if any(event["command"] == command for event in controls):
@@ -137,12 +180,12 @@ class Project:
             if action == "message":
                 require(number == 0 and text.strip() and len(text.encode()) <= 1800, "主脑需要非空消息，最多 1800 字节")
                 goal = state["goal"] + 1
-                task, values = bind(brain, goal, parse_signature(signature), bindings)
-                values[goal_path(goal) + "/instruction"] = text
-                values[goal_path(goal) + "/program"] = (PROMPTS / "principal.md").read_text()
-                values[key("conversation", len(brain.entries("/conversation/")) + 1)] = dict(
-                    role="user", text=text, task=task, goal=goal)
-                brain.commit("message", values, command=command, **initial(goal, 18, task))
+                values = {goal_path(goal) + "/instruction": text,
+                          goal_path(goal) + "/planner": (PROMPTS / "principal.md").read_text(),
+                          goal_path(goal) + "/program": (PROMPTS / "worker.md").read_text(),
+                          self.next_message(): dict(role="user", text=text, goal=goal)}
+                brain.commit("message", values, command=command, **initial(goal, 18, None),
+                             history=state.get("results", {}), results={}, order=[])
             elif action in ("freeze", "thaw"):
                 require(number == 0 and state["frozen"] == (action == "thaw"), "全局状态不匹配")
                 brain.commit(action, command=command, frozen=action == "freeze")
@@ -161,7 +204,7 @@ class Project:
                 else:
                     require(action in ("pause", "resume") and state["paused"] == (action == "resume"), "单脑状态不匹配")
                     mode = "ready" if state["mode"] in ("running", "interrupted") else state["mode"]
-                    brain.commit(action, command=command, paused=action == "pause", ticket=None, mode=mode, error="")
+                    brain.commit(action, command=command, paused=action == "pause", ticket=None, mode=mode)
             self.reconcile()
             self.schedule()
 
@@ -204,44 +247,25 @@ class Project:
         segments = focus.split("/")
         prefixes = ["/".join(segments[:end]) for end in range(2, len(segments)+1, 2)]
         paths = [prefix + "/instruction" for prefix in prefixes]
-        if not brain.number:
-            paths.insert(2, goal_path(state["goal"]) + "/program")
-        instruction = "\n".join(brain.read(path) for path in [paths[0], *paths[2:]])
         task = state["task"]
-        materials = task["inputs"]
-        observations = state["observations"]
-        visible = list(materials) + observations[-6:]
-        context = dict(goal=brain.read(paths[1]), signature=task["signature"], writes=task["writes"],
-                       materials={name: brain.argument(path) for name, path in materials.items()},
-                       observations={path: self.value(brain, path) for path in observations[-6:]},
-                       remaining=state["remaining"])
-        actions = []
-        if brain.number:
-            actions.extend(["report", "gap"])
-        else:
-            workers = self.workers()
-            unread = self.unread()
-            active = any(worker.state["mode"] in ACTIVE for worker in workers)
-            context["workers"] = {str(worker.number): dict(task=worker.read(goal_path(state["goal"]) + "/instruction"),
-                                                          status=worker.state["mode"]) for worker in workers}
-            context["unread"] = unread
-            if not active and not unread:
-                context["evidence"] = [path for path in visible if ":/reports/" in path] or visible
-                actions.extend(["reply", "gap"])
-            if active and not unread:
-                actions.append("wait")
-            if len(workers) < MAXIMUM_WORKERS and state["remaining"] > 3 and not unread and not active and not any(
-                    self.principal.read(key("delegations", member.number))["focus"] == focus for member in workers):
-                context["slots"] = MAXIMUM_WORKERS - len(workers)
-                actions.append("delegate")
-            inspectable = [reference(worker, path) for worker in workers for path in worker.published
-                           if reference(worker, path) not in visible]
-            if unread:
-                actions.append("inspect")
-            elif inspectable and state["remaining"] > 1:
-                context["inspectable"] = inspectable
-                actions.append("inspect")
-        if state["remaining"] > 1 and not context.get("unread"):
+        goal = brain.read(paths[1])
+        if not brain.number:
+            paths.insert(2, goal_path(state["goal"]) + ("/program" if task else "/planner"))
+        instruction = "\n".join(brain.read(path) for path in [paths[0], *paths[2:]])
+        if not task:
+            context = dict(goal=goal, actions=["plan"], previous=list(state["history"]))
+            if state["error"] and state["rejected"]:
+                context["rejected"] = brain.read(state["rejected"])
+                context["correction"] = state["error"]
+            return dict(paths=paths, instruction=instruction, context=context)
+        observations = state["observations"][-6:]
+        visible = list(task["inputs"]) + observations
+        actions = ["report" if brain.number else "reply", "gap"]
+        context = dict(goal=goal, signature=task["signature"], writes=task["writes"],
+                       materials={name: brain.argument(path) for name, path in task["inputs"].items()},
+                       observations={path: self.value(brain, path) for path in observations},
+                       remaining=state["remaining"], actions=actions)
+        if state["remaining"] > 1:
             if len(prefixes) < 4:
                 actions.append("focus")
             if len(prefixes) > 2:
@@ -250,7 +274,14 @@ class Project:
             if summaries:
                 context["readable"] = summaries
                 actions.append("read")
-        context["actions"] = actions
+            if not brain.number and self.workers():
+                inspectable = []
+                for worker in self.workers():
+                    report, = worker.entries("/reports/")
+                    choices = worker.published if reference(worker, report) in observations else [report]
+                    inspectable.extend(reference(worker, path) for path in choices if reference(worker, path) not in visible)
+                context["inspectable"] = inspectable
+                actions.append("inspect")
         return dict(paths=paths, instruction=instruction, context=context, visible=visible)
 
     def launch(self, brain, command=None):
@@ -267,6 +298,7 @@ class Project:
 
     def infer(self, brain, ticket, call, model):
         usage = None
+        proposal = None
         context = call["context"]
         try:
             proposal, usage = model.complete(call["instruction"], context)
@@ -278,7 +310,9 @@ class Project:
         except Exception as error:
             with self.lock:
                 if brain.state["ticket"] == ticket:
-                    brain.commit("interrupted", mode="interrupted", ticket=None, paused=True,
+                    rejected = key("turns", ticket) + "/rejected" if proposal is not None else None
+                    brain.commit("interrupted", {rejected: proposal} if rejected else {}, rejected=rejected,
+                                 mode="interrupted", ticket=None, paused=True,
                                  usage=usage, error=str(error)[:500])
                 else:
                     brain.commit("discarded", usage=usage)
@@ -298,11 +332,7 @@ class Project:
         turn = key("turns", ticket)
         values = {turn + "/action": proposal}
         changes = dict(mode="ready", ticket=None)
-        if action == "inspect" and context["unread"]:
-            require(set(proposal) == {"action"}, "Notification batch expected")
-            sources = context["unread"]
-            changes["observations"] = state["observations"] + sources
-        elif action in ("inspect", "read"):
+        if action in ("inspect", "read"):
             choices = context["inspectable"] if action == "inspect" else context["readable"]
             require(set(proposal) == {"action", "sources"} and sources and set(sources).issubset(choices), "Wrong read scope")
             for path in sources:
@@ -312,27 +342,16 @@ class Project:
             text = proposal["text"]
             require(set(proposal) == {"action", "text", "sources"} and type(text) is str and text.strip(), "Invalid action body")
             require(set(sources).issubset(call["visible"]), "Inspect sources before citing them")
-        if action == "delegate":
-            tasks = proposal["assignments"]
-            require(set(proposal) == {"action", "assignments"} and type(tasks) is list and
-                    0 < len(tasks) <= context["slots"], "Invalid batch")
-            assigned = {entry["task"].strip() for entry in context["workers"].values()}
-            for number, task in enumerate(tasks, len(self.brains)):
-                require(set(task) == {"name", "text", "sources", "writes"} and type(task["text"]) is str and task["text"].strip()
-                        and task["text"].strip() not in assigned, "Each assignment needs a distinct mission")
-                assigned.add(task["text"].strip())
-                available = state["task"]["inputs"]
-                require(type(task["sources"]) is list and set(task["sources"]).issubset(available),
-                        "Only explicitly shared materials can be delegated")
-                require(type(task["writes"]) is list, "工作脑需要声明写参")
-                signature = task_signature(task["name"], task["sources"], task["writes"], [])
-                inputs = {name: available[name] for name in task["sources"]}
-                values[key("delegations", number)] = dict(number=number, goal=state["goal"], focus=state["focus"],
-                                                         limit=6, text=task["text"], task=signature, inputs=inputs)
-            changes["mode"] = "waiting"
-        elif action == "wait":
-            require(set(proposal) == {"action"}, "Only wait expected")
-            changes["mode"] = "waiting"
+        if action == "plan":
+            tasks, order, roots, materials = compile_plan(proposal, len(self.brains), state["goal"],
+                                                          state["history"], context["goal"])
+            values.update(materials)
+            final = tasks.pop(0)
+            values[goal_path(state["goal"]) + "/task"] = final
+            for number, worker in zip(tasks, proposal["workers"]):
+                values[key("delegations", number)] = dict(number=number, goal=state["goal"],
+                                                         text=worker["text"], task=tasks[number])
+            changes.update(mode="waiting", task=final, order=order, roots=roots)
         elif action in ("reply", "report", "gap"):
             task = state["task"]
             paths = task["inputs"]
@@ -344,18 +363,22 @@ class Project:
                 require(set(proposal) == {"action", "outputs", "sources"}, "请按写参提交产出")
                 outputs = proposal["outputs"]
                 require(type(outputs) is dict and outputs.keys() == set(task["writes"]), "实际产出必须逐一匹配声明的写参")
-                allowed = context["evidence"] if action == "reply" else call["visible"]
+                allowed = call["visible"]
                 require(set(sources).issubset(allowed) and (not allowed or sources), "请引用本轮的有效依据")
                 record["results"] = {name: key("results", state["goal"]) + "/" + name for name in task["writes"]}
                 for name, path in record["results"].items():
                     values.update(leaves(path, outputs[name]))
                 changes["mode"] = "completed"
-            sources = brain.source_paths(sources)
+            if not brain.number:
+                sources = [reference(self.brains[provider], self.brains[provider].entries("/reports/")[0])
+                           if (provider := task["providers"].get(source)) else source for source in sources]
+            sources = brain.source_paths(dict.fromkeys(sources))
             record["sources"] = sources
             if brain.number:
                 values[key("reports", ticket)] = dict(record, action=action, inputs=brain.source_paths(paths))
             else:
-                values[key("conversation", len(brain.entries("/conversation/")) + 1)] = dict(record, role="principal")
+                values[self.next_message()] = dict(record, role="principal")
+                changes["results"] = record.get("results", {})
         elif action == "focus":
             level = "trials" if "/branches/" in state["focus"] else "branches"
             changes["focus"] = state["focus"] + key(level, ticket)
@@ -368,9 +391,9 @@ class Project:
             changes["observations"] = state["observations"] + [path]
         values[turn + "/receipt"] = dict(action=action, outputs=list(values)[1:], sources=sources)
         brain.commit(action, values, usage=usage, **changes)
-        if action == "delegate":
-            for path in values[turn + "/receipt"]["outputs"]:
-                self.deliver(values[path])
+        if action == "plan":
+            for number in tasks:
+                self.deliver(values[key("delegations", number)])
 
     def snapshot(self):
         with self.lock:
