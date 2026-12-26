@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Canopy · 树冠</title>
+<link rel="stylesheet" href="/panel.css">
+<script type="module" src="/panel.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand"><svg width="32" height="32" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path d="M16 1 26 11H6Z"/><path opacity=".8" d="M8 14H24L30 20H2Z"/><path opacity=".55" d="M7 23H25L31 29H1Z"/><path d="M14 28H18V32H14Z"/></svg>Canopy</div>
+  <nav><button id="monitor" aria-pressed="true">运行现场</button><button id="permissions" aria-pressed="false">空间权限</button></nav>
+  <div class="connection"><span id="model"></span><span id="health">连接中</span></div>
+</header>
+<main>
+  <div id="notice" role="alert" hidden></div>
+  <section class="summary">
+    <div><div class="line"><strong id="title">主脑</strong><span class="badge" id="state"></span></div><div id="metrics"></div></div>
+    <div class="line"><button id="follow">跟随最新</button><button id="freeze" class="solid" disabled>暂停全部</button></div>
+  </section>
+  <div class="panels">
+    <section class="column" id="directory">
+      <h2>脑与空间 <span id="total"></span></h2>
+      <div class="scroll"><div id="people"></div><div id="operations"></div>
+        <div id="tree"></div>
+      </div>
+    </section>
+    <section class="column">
+      <h2 id="streamHeading">事件时间线</h2>
+      <div class="scroll" id="timeline"></div>
+    </section>
+    <section class="column">
+      <div id="tabs"><button id="details" aria-pressed="true">节点详情</button><button id="prompts" aria-pressed="false">本轮提示词</button><span>只读</span></div>
+      <div class="scroll" id="inspector"></div>
+    </section>
+  </div>
+  <section class="conversation">
+    <div id="messages" aria-live="polite"></div>
+    <form id="composer">
+      <textarea id="message" rows="2" placeholder="向主脑提出任务或补充要求…" aria-label="发给主脑" required></textarea>
+      <details id="sharing"><summary>可分发材料 · 每行一份</summary>
+        <textarea id="materials" rows="3" placeholder="只填写允许主脑复制给工作脑的内容" aria-label="可分发材料"></textarea>
+      </details>
+      <div class="line"><button type="button" id="example">填入双脑示例</button><span id="warning"></span><button class="solid" id="send" disabled>发送给主脑 ↑</button></div>
+    </form>
+  </section>
+</main>
+</body>
+</html>
