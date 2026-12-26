@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import re
 import struct
 import time
 from pathlib import Path
@@ -19,6 +20,56 @@ def key(collection, number):
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def identifier(name):
+    return type(name) is str and name.isidentifier() and name not in ("rwfunc", "inplace")
+
+
+def parameter(name):
+    return type(name) is str and identifier(name.removesuffix("/"))
+
+
+def task_signature(name, reads, writes, inplace):
+    require(identifier(name), "请用中文或其他有效标识符命名任务")
+    require(1 <= len(writes) <= 8 and len(reads) + len(inplace) <= 8, "任务需要 1 至 8 个写参，最多 8 个输入")
+    names = reads + writes
+    require(all(map(parameter, names)), "参数应为标识符，目录参数以 / 结尾")
+    require(len({item.removesuffix("/") for item in names}) == len(names),
+            "参数名不可重复，同一参数读写只在右侧声明一次 inplace")
+    outputs = [("inplace " if item in inplace else "") + item for item in writes]
+    signature = f"rwfunc {name}({', '.join(reads)}) -> ({', '.join(outputs)})"
+    return dict(signature=signature, reads=reads, writes=writes, inplace=inplace)
+
+
+def parse_signature(signature):
+    match = re.fullmatch(r"rwfunc\s+(\w+)\s*\(([^()]*)\)\s*->\s*\(([^()]*)\)", signature.strip())
+    require(match, "签名格式为 rwfunc 函数名(读参, 目录/) -> (写参, inplace 进度)")
+    name, left, right = match.groups()
+    reads = [item.strip() for item in left.split(",")] if left.strip() else []
+    outputs = [item.strip().split() for item in right.split(",")]
+    require(all(len(item) == 1 or len(item) == 2 and item[0] == "inplace" for item in outputs),
+            "写参应为参数名或 inplace 参数名")
+    return task_signature(name, reads, [item[-1] for item in outputs], [item[-1] for item in outputs if len(item) == 2])
+
+
+def leaves(root, value):
+    if not root.endswith("/"):
+        require(type(value) is str and value.strip(), f"{root} 需要非空文本")
+        return {root: value}
+    require(type(value) is list and value, f"{root} 需要至少一个子路径")
+    result = {}
+    for entry in value:
+        require(type(entry) is dict and entry.keys() == {"path", "text"}, "目录项需要 path 和 text")
+        path = entry["path"]
+        require(type(path) is str and all(re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", part) for part in path.split("/")),
+                "目录项必须使用相对路径，如 灯塔/明信片")
+        require(root + path not in result, f"子路径重复 {path}")
+        result.update(leaves(root + path, entry["text"]))
+    for path in result:
+        parts = path.split("/")
+        require(all("/".join(parts[:end]) not in result for end in range(1, len(parts))), "子路径不能同时是文件和目录")
+    return result
 
 
 def lock_project(directory):
@@ -58,7 +109,31 @@ class Brain:
 
     def read(self, path):
         require(path in self.published, "Unpublished key")
-        return self.decode(self.space.get(path))
+        record = self.space.get(path)
+        if path.startswith(("/arguments/", "/results/")):
+            length = struct.unpack_from("<Q", record)[0]
+            return record[16:16 + length].decode()
+        return self.decode(record)
+
+    def argument(self, path):
+        if not path.endswith("/"):
+            return self.read(path)
+        entries = self.entries(path)
+        require(entries, f"引用的目录为空或不存在 {path}")
+        return [dict(path=entry[len(path):], text=self.read(entry)) for entry in entries]
+
+    def source_paths(self, sources):
+        inputs = self.state["task"]["inputs"]
+        result = []
+        for source in sources:
+            path = inputs.get(source, source)
+            result.extend(self.entries(path) if path.endswith("/") else [path])
+        return result
+
+    def expand(self, item):
+        if type(item) is dict and "results" in item:
+            return dict(item, outputs={name: self.argument(path) for name, path in item["results"].items()})
+        return item
 
     def index(self, event):
         self.events.append(event)
@@ -68,7 +143,8 @@ class Brain:
             self.published[path] = event["sequence"]
 
     def write(self, path, value):
-        self.space.set(path, encode(value).encode(), struct.pack("<BH", 1, 11) + b"string/utf8")
+        text = value if path.startswith(("/arguments/", "/results/")) else encode(value)
+        self.space.set(path, text.encode(), struct.pack("<BH", 1, 11) + b"string/utf8")
 
     def commit(self, action, values=None, *, usage=None, command=None, **changes):
         values = values or {}

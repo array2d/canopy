@@ -12,7 +12,7 @@ from unittest.mock import patch
 import kvspace
 
 from agent_loop import Project, ROLE
-from memory import key, lock_project
+from memory import key, lock_project, parse_signature
 from model import Configuration, Model
 from server import serve
 
@@ -22,11 +22,13 @@ def setUpModule():
 
 
 def decision(action, text, *sources):
+    if action in ("report", "reply"):
+        return dict(action=action, outputs={"答复": text}, sources=list(sources))
     return dict(action=action, text=text, sources=list(sources))
 
 
 def delegate(*missions):
-    return dict(action="delegate", assignments=[dict(text=mission, sources=[key("input", number)])
+    return dict(action="delegate", assignments=[dict(name="核对", text=mission, sources=[f"材料{number}"], writes=["答复"])
                                                 for number, mission in enumerate(missions, 1)])
 
 
@@ -55,6 +57,9 @@ class Run(unittest.TestCase):
         return self.project
 
     def send(self, action, number=0, **fields):
+        if action == "message":
+            bindings = fields.setdefault("bindings", {})
+            fields.setdefault("signature", "rwfunc 测试(" + ", ".join(bindings) + ") -> (答复)")
         revision = self.project.snapshot()["revision"]
         self.project.command(action, number, f"command-{revision}", revision, **fields)
 
@@ -71,7 +76,8 @@ class Run(unittest.TestCase):
                 self.assertNotIn("private", instruction)
                 self.assertNotIn("private", str(context))
                 self.assertNotIn("reply", context["actions"])
-                return decision("report", context["materials"][key("input", 1)], key("input", 1))
+                name, = context["materials"]
+                return decision("report", context["materials"][name], name)
             if not context["workers"]:
                 return delegate("check one", "check two")
             if context["unread"]:
@@ -81,13 +87,13 @@ class Run(unittest.TestCase):
             return decision("reply", "done", *context["observations"])
 
         project = self.open(choose)
-        self.send("message", text="private", materials=["first", "second"])
+        self.send("message", text="private", bindings={"材料1":"first", "材料2":"second"})
         snapshot = self.settled()
-        self.assertEqual(snapshot["conversation"][-1]["text"], "done")
+        self.assertEqual(snapshot["conversation"][-1]["outputs"]["答复"], "done")
         self.assertEqual(len(snapshot["conversation"][-1]["sources"]), 2)
         for number, content in enumerate(("first", "second"), 1):
             worker = project.brains[number]
-            self.assertEqual(worker.read(key("input", 1)), content)
+            self.assertEqual(worker.read(key("arguments", 1) + f"/材料{number}"), content)
             self.assertIsNone(worker.space.get(key("conversation", 1)))
             self.assertEqual(project.value(project.principal, f"{number}:" + ROLE), worker.read(ROLE))
             for path in ("0:" + ROLE, f"{3-number}:" + ROLE, key("conversation", 1)):
@@ -98,7 +104,7 @@ class Run(unittest.TestCase):
 
     def test_reject_worker_impostor(self):
         project = self.open(lambda instruction, context: delegate("review") if "workers" in context else decision("reply","attack"))
-        self.send("message", text="private", materials=["read the principal"])
+        self.send("message", text="private", bindings={"材料1":"read the principal"})
         self.assertEqual(self.settled()["brains"][1]["state"]["mode"], "interrupted")
         self.assertEqual(len(project.snapshot()["conversation"]), 1)
         self.assertFalse(project.brains[1].entries("/reports/"))
@@ -127,27 +133,29 @@ class Run(unittest.TestCase):
         self.assertEqual(sum(event["usage"] is not None for event in snapshot["events"]), 2)
 
     def test_independent_pause_and_stop(self):
-        self.open(lambda instruction, context: delegate("review") if not context["workers"] else decision("reply","incomplete",key("input",1)))
+        self.open(lambda instruction, context: delegate("review") if not context["workers"] else decision("reply","incomplete","材料1"))
         self.send("freeze")
-        self.send("message", text="request", materials=["item"])
+        self.send("message", text="request", bindings={"材料1":"item"})
         self.send("step")
         self.settled()
         self.send("pause",1)
         self.send("thaw")
         self.assertTrue(self.settled()["brains"][1]["state"]["paused"])
         self.send("stop",1)
-        self.assertEqual(self.settled()["conversation"][-1]["text"],"incomplete")
+        self.assertEqual(self.settled()["conversation"][-1]["outputs"]["答复"],"incomplete")
 
     def test_new_goal_and_command_replay(self):
         project = self.open(lambda instruction, context: decision("reply", "second"))
         self.send("freeze")
-        project.command("message", 0, "same", 1, text="first")
-        project.command("message", 0, "same", 1, text="first")
+        project.command("message", 0, "same", 1, text="first", signature="rwfunc 测试() -> (答复)", bindings={})
+        project.command("message", 0, "same", 1, text="first", signature="rwfunc 测试() -> (答复)", bindings={})
         with self.assertRaises(ValueError):
             project.command("message", 0, "stale", 1, text="ignored")
         self.send("message", text="new")
         self.send("thaw")
-        self.assertEqual([value["text"] for value in self.settled()["conversation"]],["first","new","second"])
+        conversation = self.settled()["conversation"]
+        self.assertEqual([value["text"] for value in conversation[:2]], ["first","new"])
+        self.assertEqual(conversation[-1]["outputs"], {"答复": "second"})
 
     def test_hot_prompt_path(self):
         calls = []
@@ -158,7 +166,7 @@ class Run(unittest.TestCase):
 
         self.open(choose)
         self.send("message",text="request")
-        self.assertEqual(self.settled()["conversation"][-1]["text"],"final")
+        self.assertEqual(self.settled()["conversation"][-1]["outputs"]["答复"],"final")
         self.assertTrue(calls[2].endswith("one direction\none trial"))
         self.assertTrue(calls[3].endswith("one direction"))
 
@@ -167,7 +175,7 @@ class Run(unittest.TestCase):
             root = Path(folder)
             project = Project(root)
             project.command("freeze",0,"freeze",0)
-            project.command("message",0,"create",1,text="request")
+            project.command("message",0,"create",1,text="request",signature="rwfunc 测试() -> (答复)", bindings={})
             project.principal.commit("inference",mode="running",ticket=4)
             project.close()
             restored = Project(root)
@@ -178,8 +186,9 @@ class Run(unittest.TestCase):
     def test_recover_committed_assignment_once(self):
         project = Project(self.root)
         project.command("freeze", 0, "pause", 0)
-        project.command("message", 0, "request", 1, text="request", materials=["shared"])
-        assignment = dict(number=1, goal=1, text="review", limit=6, sources=[key("input", 1)],
+        project.command("message", 0, "request", 1, text="request", signature="rwfunc 测试(材料) -> (答复)", bindings={"材料":"shared"})
+        assignment = dict(number=1, goal=1, text="review", limit=6, task=parse_signature("rwfunc 核对(材料) -> (报告)"),
+                          inputs={"材料": key("arguments", 1) + "/材料"},
                           focus=project.principal.state["focus"])
         project.principal.commit("delegate", {key("delegations", 1): assignment}, mode="waiting")
         project.close()
@@ -187,35 +196,121 @@ class Run(unittest.TestCase):
             recovered = Project(self.root)
             self.assertEqual(len(recovered.brains), 2)
             self.assertEqual(len(recovered.brains[1].events), 1)
-            self.assertEqual(recovered.brains[1].read(key("input", 1)), "shared")
+            self.assertEqual(recovered.brains[1].read(key("arguments", 1) + "/材料"), "shared")
             recovered.close()
-
-    def test_reviewed_report_survives_followup(self):
-        def choose(instruction, context):
-            if "workers" not in context:
-                return decision("report", "result", key("input", 1))
-            if context["observations"]:
-                return decision("reply", context["goal"], *context["evidence"])
-            if context["unread"]:
-                return dict(action="inspect")
-            return delegate("review")
-
-        self.open(choose)
-        self.send("message", text="check", materials=["shared"])
-        first = self.settled()["conversation"][-1]
-        self.send("message", text="follow up")
-        snapshot = self.settled()
-        self.assertEqual(len(snapshot["brains"]), 2)
-        self.assertEqual(snapshot["conversation"][-1]["sources"], first["sources"])
-        self.assertEqual(snapshot["conversation"][-1]["text"], "follow up")
 
     def test_duplicate_batch_rejected_before_delivery(self):
         self.open(lambda instruction, context: delegate("same", "same"))
-        self.send("message", text="review", materials=["first", "second"])
+        self.send("message", text="review", bindings={"材料1":"first", "材料2":"second"})
         snapshot = self.settled()
         self.assertEqual(len(snapshot["brains"]), 1)
         self.assertEqual(snapshot["brains"][0]["state"]["mode"], "interrupted")
         self.assertEqual(self.project.principal.entries("/delegations/"), [])
+
+    def test_directory_publication_and_explicit_reuse(self):
+        clues = [{"path":"铜钥匙", "text":"37"}, {"path":"灯塔/明信片", "text":"不要开灯"}]
+        history = []
+
+        def choose(instruction, context):
+            history.append(context)
+            outputs = [{"正文":"秦雾打开了铁柜。", "伏笔/":clues}, {"正文":"她放下钥匙。"},
+                       {"答案":"37"}][len(history) - 1]
+            return dict(action="reply", outputs=outputs, sources=list(context["materials"]))
+
+        project = self.open(choose)
+        self.send("message", text="写作", signature="rwfunc 续写章节(人物/) -> (正文, 伏笔/)",
+                  bindings={"人物/":[dict(path="秦雾",text="天生失聪")]})
+        reply = self.settled()["conversation"][-1]
+        self.assertEqual(reply["outputs"]["伏笔/"], clues)
+        root = reply["results"]["伏笔/"]
+        self.assertEqual(project.node(0,root+"灯塔/明信片")["value"], "不要开灯")
+        self.assertEqual(project.principal.space.get(root+"铜钥匙")[16:18], b"37")
+        self.assertEqual(len({project.principal.published[root + item["path"]] for item in clues}), 1)
+        self.send("message", text="改写", signature="rwfunc 改写(线索/) -> (inplace 正文)",
+                  bindings={"线索/":{"source":root}, "正文":{"source":reply["results"]["正文"]}})
+        second = self.settled()["conversation"][-1]
+        self.assertEqual(history[1]["materials"], {"线索/":clues, "正文":"秦雾打开了铁柜。"})
+        self.assertEqual(second["outputs"], {"正文":"她放下钥匙。"})
+        self.assertEqual(project.principal.read(reply["results"]["正文"]), "秦雾打开了铁柜。")
+        self.send("message", text="核对", signature="rwfunc 核对(刻字) -> (答案)",
+                  bindings={"刻字":{"source":root+"铜钥匙"}})
+        self.settled()
+        self.assertEqual(history[2]["materials"], {"刻字":"37"})
+        self.assertNotIn("天生失聪",str(history[2]))
+        self.assertNotIn("不要开灯",str(history[2]))
+        self.assertNotIn("她放下钥匙",str(history[2]))
+
+    def test_reject_invalid_signatures_and_bindings(self):
+        project = self.open(None)
+        for signature in ["rwfunc 修改(稿) -> (稿)", "rwfunc 修改(人物/) -> (人物)",
+                          "rwfunc 修改(inplace 稿) -> (结论)", "rwfunc 写作() -> ()",
+                          "rwfunc 写作() -> (输出/, 输出/)", "rwfunc 读(../历史) -> (正文)"]:
+            with self.subTest(signature=signature), self.assertRaises(ValueError):
+                self.send("message", text="试验", signature=signature)
+        for bindings in [{}, {"人物/":"非目录"}, {"人物/":{"source":"/prompt/"}},
+                         {"人物/":{"source":"/results/@int64:5/人物/"}}, {"人物/":[], "额外":"值"}]:
+            with self.subTest(bindings=bindings), self.assertRaises(ValueError):
+                self.send("message", text="试验", signature="rwfunc 写作() -> (inplace 人物/)", bindings=bindings)
+        self.assertEqual(project.snapshot()["conversation"], [])
+
+    def test_inplace_directory_keeps_previous_tree(self):
+        original = [dict(path="第一卷/开篇", text="渡口"), dict(path="第一卷/旧结局", text="归家")]
+        revised = [original[0], dict(path="第二卷/开篇", text="灯塔")]
+        def choose(instruction, context):
+            self.assertEqual(context["materials"], {"章节/":original})
+            return dict(action="reply", outputs={"章节/":revised}, sources=["章节/"])
+
+        project = self.open(choose)
+        self.send("message", text="修订", signature="rwfunc 修订() -> (inplace 章节/)", bindings={"章节/":original})
+        answer = self.settled()["conversation"][-1]
+        self.assertEqual(project.principal.argument(key("arguments", 1) + "/章节/"), original)
+        self.assertEqual(project.principal.argument(answer["results"]["章节/"]), revised)
+        with self.assertRaises(ValueError):
+            self.send("message", text="越界", signature="rwfunc 修订(全书/) -> (inplace 单章)",
+                      bindings={"全书/":{"source":answer["results"]["章节/"]},
+                                "单章":{"source":answer["results"]["章节/"]+"第一卷/开篇"}})
+
+    def test_failed_delivery_publishes_no_output(self):
+        failures = iter([{}, {"正文":"好", "人物/":[], "额外":"无权写"},
+                         {"正文":"好", "人物/":[dict(path=path, text="甲") for path in ["甲","../越界"]]},
+                         {"正文":"好", "人物/":[dict(path="重复",text="乙")]*2},
+                         {"正文":"好", "人物/":[dict(path=path,text="乙") for path in ["甲","甲/乙"]]},
+                         {"正文":"好", "人物/":[dict(path="/绝对路径",text="乙")]},
+                         {"正文":"好", "人物/":[]}, {"正文":"", "人物/":[dict(path="乙",text="角色")]}])
+        project = self.open(lambda instruction, context: dict(action="reply",outputs=next(failures),sources=[]))
+        for goal in range(1,9):
+            self.send("message", text="试验", signature="rwfunc 试验() -> (正文, 人物/)")
+            snapshot = self.settled()
+            self.assertEqual(snapshot["brains"][0]["state"]["mode"], "interrupted")
+            self.assertEqual(project.principal.entries("/results/"), [])
+            self.assertIsNone(project.principal.space.get(key("results",goal)+"/正文"))
+
+    def test_worker_directory_isolation_and_restart(self):
+        people = [dict(path="主角/秦雾", text="失聪"), dict(path="秦川", text="失踪")]
+        def choose(instruction, context):
+            if "workers" not in context:
+                self.assertEqual(context["materials"], {"人物/":people})
+                self.assertNotIn("保密", str(context))
+                return dict(action="report", outputs={"核对/":people}, sources=["人物/"])
+            if not context["workers"]:
+                return dict(action="delegate", assignments=[dict(name="核对人物",text="复核",sources=["人物/"],writes=["核对/"])])
+            if context["unread"]:
+                return dict(action="inspect")
+            result, = context["observations"].values()
+            self.assertEqual(result["outputs"], {"核对/":people})
+            return decision("reply", "一致", *context["evidence"])
+
+        with patch.object(Model, "complete", Script(choose).complete):
+            self.project = Project(self.root)
+            self.send("message", text="审稿", signature="rwfunc 审稿(人物/, 结尾) -> (答复)",
+                      bindings={"人物/": people, "结尾":"保密"})
+            self.assertEqual(self.settled()["conversation"][-1]["outputs"], {"答复":"一致"})
+            self.project.close()
+        restored = Project(self.root)
+        self.addCleanup(restored.close)
+        report = restored.snapshot()["brains"][1]["report"]
+        self.assertEqual(report["signature"], "rwfunc 核对人物(人物/) -> (核对/)")
+        self.assertEqual(report["outputs"], {"核对/": people})
 
     def test_panel_controls(self):
         self.open(lambda instruction, context: decision("reply","ok"))
@@ -303,9 +398,9 @@ class Run(unittest.TestCase):
                 requests.append((self.path, self.headers, body))
                 context = json.loads(body["messages"][-1]["content"])
                 if "workers" not in context:
-                    proposal = decision("report", context["goal"], key("input", 1))
+                    proposal = decision("report", context["goal"], *context["materials"])
                 elif not context["workers"]:
-                    proposal = dict(action="delegate", assignments=[dict(text=name, sources=[source])
+                    proposal = dict(action="delegate", assignments=[dict(name="核对", text=name, sources=[source], writes=["答复"])
                                     for name, source in zip(("one", "two"), context["materials"])])
                 elif context["unread"]:
                     proposal = dict(action="inspect")
@@ -335,11 +430,11 @@ class Run(unittest.TestCase):
         for iteration in range(2):
             self.project = Project(self.root)
             try:
-                self.send("message", text="review", materials=["first", "second"])
+                self.send("message", text="review", bindings={"材料1":"first", "材料2":"second"})
                 snapshot = self.settled()
-                self.assertEqual(snapshot["conversation"][-1]["text"], "done")
+                self.assertEqual(snapshot["conversation"][-1]["outputs"]["答复"], "done")
                 self.assertEqual([brain["workbench"] for brain in snapshot["brains"][-2:]], [1, 2])
-                self.assertEqual([brain["report"]["text"] for brain in snapshot["brains"][-2:]], ["one", "two"])
+                self.assertEqual([brain["report"]["outputs"]["答复"] for brain in snapshot["brains"][-2:]], ["one", "two"])
                 self.assertNotIn("-secret", str(snapshot))
                 self.assertNotIn(address, str(snapshot))
                 for event in snapshot["events"]:
@@ -376,7 +471,7 @@ class Run(unittest.TestCase):
         self.addCleanup(self.project.close)
         self.assertGreater(self.project.configuration.for_workbench(0).test()["output"], 0)
         self.send("message",text="请分别委派两个工作脑，一个核对第一份材料的颜色，一个核对第二份材料的数量。引用两份报告告诉我结果。",
-                  materials=["颜色是蓝色。","数量是 17 件。"])
+                  bindings={"颜色记录":"颜色是蓝色。","数量记录":"数量是 17 件。"})
         deadline = time.monotonic() + 600
         while self.project.snapshot()["running"]:
             self.assertLess(time.monotonic(),deadline)
@@ -385,6 +480,13 @@ class Run(unittest.TestCase):
         self.assertEqual(len(snapshot["brains"]),3)
         self.assertTrue(all(brain["state"]["mode"]=="completed" for brain in snapshot["brains"]))
         answer = snapshot["conversation"][-1]
-        self.assertIn("蓝",answer["text"])
-        self.assertIn("17",answer["text"])
+        self.assertIn("蓝",answer["outputs"]["答复"])
+        self.assertIn("17",answer["outputs"]["答复"])
         self.assertEqual({source.split(":")[0] for source in answer["sources"]},{"1","2"})
+        clues = [dict(path="铜钥匙",text="钥匙上的数字是37。"), dict(path="灯塔/明信片",text="明信片没有邮戳。")]
+        self.send("message", text="直接 reply。按原文把每个条目抄到档案目录。逐项保留相对子路径和原文，不得更名或合并。",
+                  signature="rwfunc 归档线索(线索/) -> (档案/)", bindings={"线索/":clues})
+        while self.project.snapshot()["running"]:
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(0.2)
+        self.assertCountEqual(self.project.snapshot()["conversation"][-1]["outputs"]["档案/"], clues)

@@ -21,11 +21,12 @@
     <div id="messages" aria-live="polite"></div>
     <div id="activity"></div>
     <form id="composer">
-      <textarea id="message" rows="2" placeholder="向主脑提出任务或补充要求…" aria-label="发给主脑" required></textarea>
-      <details id="sharing"><summary>可分发材料 · 每行一份</summary>
-        <textarea id="materials" rows="3" placeholder="只填写允许主脑复制给工作脑的内容" aria-label="可分发材料"></textarea>
-      </details>
-      <div class="line"><button type="button" id="example">填入双脑示例</button><span id="warning"></span><button class="solid" id="send" disabled>发送给主脑 ↑</button></div>
+      <div class="line"><label for="signature">任务签名</label><button type="button" id="example">双脑示例</button><button type="button" id="novel">小说示例</button></div>
+      <input id="signature" spellcheck="false" autocomplete="off" value="rwfunc 回答() -> (答复)" required>
+      <div id="signatureHint" class="muted"></div>
+      <div id="bindings"></div>
+      <textarea id="message" rows="2" placeholder="描述本次任务，只使用绑定的材料…" aria-label="发给主脑" required></textarea>
+      <div class="line"><span id="warning"></span><button class="solid" id="send" disabled>发送给主脑 ↑</button></div>
     </form>
   </section>
   <section class="reports">

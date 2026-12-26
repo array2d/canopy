@@ -31,7 +31,8 @@ def response_schema(context):
         action = dict(type="string", enum=[name])
         text = dict(type="string", minLength=1)
         if name == "delegate":
-            task = record(text=text, sources=references(materials))
+            task = record(name=text, text=text, sources=references(materials),
+                          writes=dict(type="array", items=text, minItems=1, maxItems=8))
             alternatives.append(record(action=action, assignments=dict(type="array", items=task,
                                        minItems=1, maxItems=context["slots"])))
         elif name == "wait" or name == "inspect" and context["unread"]:
@@ -39,12 +40,13 @@ def response_schema(context):
         elif name in ("inspect", "read"):
             choices = context["inspectable"] if name == "inspect" else context["readable"]
             alternatives.append(record(action=action, sources=references(choices, 1)))
-        elif name == "reply":
-            alternatives.append(record(action=action, text=text,
-                                       sources=references(context["evidence"], int(bool(context["evidence"])))))
+        elif name in ("reply", "report"):
+            directory = dict(type="array", items=record(path=text, text=text), minItems=1)
+            outputs = record(**{item: directory if item.endswith("/") else text for item in context["writes"]})
+            choices = context["evidence"] if name == "reply" else visible
+            alternatives.append(record(action=action, outputs=outputs, sources=references(choices, int(bool(choices)))))
         else:
-            minimum = int(name in ("report", "reply") and bool(visible))
-            alternatives.append(record(action=action, text=text, sources=references(visible, minimum)))
+            alternatives.append(record(action=action, text=text, sources=references(visible)))
     return record(decision=dict(anyOf=alternatives))
 
 
@@ -80,7 +82,7 @@ class Model:
                 headers["Authorization"] = "Bearer " + self.secret
             output = dict(type="json_schema", json_schema=dict(name="canopy_action", strict=True, schema=schema))
             request = dict(model=self.identity["model"], messages=messages, response_format=output,
-                           max_completion_tokens=768, temperature=0)
+                           max_tokens=768, temperature=0)
         else:
             headers["anthropic-version"] = "2023-06-01"
             if self.secret:
@@ -110,9 +112,10 @@ class Model:
         return decision, dict(self.identity, **counts, milliseconds=(time.monotonic_ns() - started) // 1000000)
 
     def test(self):
-        context = dict(actions=["reply"], goal="回复 OK", materials={}, observations={}, evidence=[])
-        decision, usage = self.complete("只提交一个 reply 动作，text 填 OK，sources 为空数组。", context)
-        require(decision["action"] == "reply" and decision["text"].strip() and decision["sources"] == [],
+        context = dict(actions=["reply"], goal="回复 OK", signature="rwfunc 测试() -> (答复)", writes=["答复"],
+                       materials={}, observations={}, evidence=[])
+        decision, usage = self.complete("只提交一个 reply 动作，outputs 的答复填 OK，sources 为空数组。", context)
+        require(decision["action"] == "reply" and decision["outputs"]["答复"].strip() and decision["sources"] == [],
                 "模型没有返回有效的 reply 动作")
         return usage
 

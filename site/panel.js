@@ -233,7 +233,7 @@ function render() {
 function update(value) {
   find("health").textContent = "已连接"
   find("health").className = ""
-  find("send").disabled = pending
+  find("send").disabled = pending || !prepared
   if (snapshot && snapshot.events.length === value.events.length && snapshot.running.join() === value.running.join()
       && JSON.stringify(snapshot.models) === JSON.stringify(value.models)) return
   const first = !snapshot
@@ -252,7 +252,8 @@ async function command(action,number,fields={}) {
     const value=await request("/command",{action,number,revision:snapshot.revision,command:crypto.randomUUID(),...fields})
     if (action==="message") {
       find("composer").reset()
-      find("sharing").open=false
+      find("bindings").replaceChildren()
+      prepareSignature()
       find("reportScope").value="current"
       tracking=true
       prompts=false
@@ -262,7 +263,7 @@ async function command(action,number,fields={}) {
     notice(error.message)
   } finally {
     pending=false
-    find("send").disabled=false
+    find("send").disabled=!prepared
     find("freeze").disabled=false
   }
 }
@@ -286,14 +287,131 @@ find("freeze").onclick=()=>command(frozen()?"thaw":"freeze",0)
 find("follow").onclick=()=>{tracking=true; selectEvent(snapshot.events.at(-1)); render()}
 find("details").onclick=()=>{prompts=false;render()}
 find("prompts").onclick=()=>{prompts=true;tracking=false;render()}
+function showDelivery(parent,item,number) {
+  if (item.text) parent.append(element("p",item.text))
+  for (const [name,value] of Object.entries(item.outputs || {})) {
+    const base = item.results[name]
+    const entries = name.endsWith("/") ? value : [{path:"",text:value}]
+    for (const entry of entries) {
+      const line = element("div","","line resultName")
+      line.append(element("strong",name + entry.path),button("查看记录 ↗",()=>details(number,base + entry.path),"plain"))
+      parent.append(line,element("p",entry.text))
+    }
+  }
+}
+function availableSources(directory) {
+  const choices = new Map()
+  for (const path of snapshot.brains[0].keys) {
+    const parts = path.match(/^\/(arguments|results)\/@int64:(\d+)\/(.+)$/)
+    if (!parts) continue
+    const [,kind,goal,key] = parts
+    const title = "任务 " + goal + (kind === "results" ? " · 产出 · " : " · 输入 · ")
+    if (!directory) choices.set(path,title+key)
+    else {
+      const segments = key.split("/")
+      for (let depth=1;depth<segments.length;depth++) {
+        const prefix = segments.slice(0,depth).join("/") + "/"
+        choices.set("/" + kind + "/@int64:" + goal + "/" + prefix,title+prefix)
+      }
+    }
+  }
+  return [...choices].reverse()
+}
+function inputField(name,value="") {
+  const text = element("textarea")
+  text.rows = 2
+  text.value = value
+  text.placeholder = "填写" + name
+  text.setAttribute("aria-label",name)
+  return text
+}
+function binding(name,inplace,initial) {
+  const group = element("div","","binding")
+  group.dataset.name = name
+  const directory = name.endsWith("/")
+  const line = element("div","","line")
+  const choice = element("select")
+  choice.setAttribute("aria-label",name + " 来源")
+  choice.add(new Option("手动填写",""))
+  for (const [path,label] of availableSources(directory)) choice.add(new Option(label,path))
+  const body = element("div")
+  choice.onchange = ()=>{body.hidden=Boolean(choice.value)}
+  line.append(element("strong",(inplace ? "inplace · " : "读参 · ") + name),choice)
+  group.append(line,body)
+  if (directory) {
+    const rows = element("div")
+    function add(entry={}) {
+      const row = element("div","","directoryEntry")
+      const path = element("input")
+      path.placeholder = "相对子路径"
+      path.setAttribute("aria-label",name+" 子路径")
+      path.value = entry.path || ""
+      const remove = button("移除",()=>row.remove(),"plain")
+      remove.type = "button"
+      row.append(path,inputField(name+" 内容",entry.text),remove)
+      rows.append(row)
+    }
+    const append = button("＋ 添加子路径",()=>add(),"plain")
+    append.type = "button"
+    body.append(rows,append)
+    for (const entry of initial || [{}]) add(entry)
+    group.value = ()=>choice.value ? {source:choice.value} : [...rows.children].map(row=>({
+      path:row.querySelector("input").value.trim(),text:row.querySelector("textarea").value
+    }))
+  } else {
+    const text = inputField(name,initial)
+    body.append(text)
+    group.value = ()=>choice.value ? {source:choice.value} : text.value
+  }
+  return group
+}
+let prepared = false
+let definitionNumber = 0
+async function prepareSignature(example) {
+  const order = ++definitionNumber
+  prepared = false
+  find("send").disabled = true
+  const hint = find("signatureHint")
+  const area = find("bindings")
+  try {
+    const task = await request("/signature",{signature:find("signature").value})
+    if (order !== definitionNumber) return
+    const previous = new Map([...area.children].map(row=>[row.dataset.name,row]))
+    area.replaceChildren(...[...task.reads,...task.inplace].map(name=>{
+      const inplace = task.inplace.includes(name)
+      const existing = previous.get(name)
+      if (!example && existing) {
+        existing.querySelector("strong").textContent = (inplace ? "inplace · " : "读参 · ") + name
+        return existing
+      }
+      return binding(name,inplace,example?.[name])
+    }))
+    hint.textContent = "写参 · " + task.writes.join("、") + "　·　目录以 / 结尾，原地读写用 inplace"
+    hint.className = "muted"
+    prepared = true
+    find("send").disabled = pending || !snapshot
+  } catch (error) {
+    if (order !== definitionNumber) return
+    hint.textContent = error.message
+    hint.className = "danger"
+  }
+}
+find("signature").oninput = ()=>prepareSignature()
 find("example").onclick=()=>{
+  find("signature").value="rwfunc 评估替换(正确性记录, 计时记录) -> (结论)"
   find("message").value="请先分别委派两个工作脑，一个核对正确性，另一个核对默认加速比。拿到两份报告后判断能否替换默认实现。要求前向和梯度均通过，相对默认配置至少加速 1.10 倍。请引用两份报告。"
-  find("materials").value="正确性记录：前向通过，梯度通过。\n计时记录：默认配置 100 微秒，候选 96 微秒，相对默认配置加速比 1.04167 倍。"
-  find("sharing").open=true
+  prepareSignature({正确性记录:"前向通过，梯度通过。",计时记录:"默认配置 100 微秒，候选 96 微秒，相对默认配置加速比 1.04167 倍。"})
+}
+find("novel").onclick=()=>{
+  find("signature").value="rwfunc 续写章节(人物/, 时间线) -> (正文, 伏笔/)"
+  find("message").value="直接 reply，无需委派。为小说续写一段正文。伏笔/ 必须有两条独立记录，分别是铜钥匙和灯塔/明信片，只写简短线索。"
+  prepareSignature({"人物/":[{path:"秦雾",text:"女，天生失聪，在旧渡口等弟弟。"},{path:"秦川",text:"秦雾的弟弟，失踪七年。"}],时间线:"凌晨四点十七分停电。秦雾用刻着37的铜钥匙打开铁柜，发现一张灯塔明信片。"})
 }
 find("composer").onsubmit=event=>{
   event.preventDefault()
-  command("message",0,{text:find("message").value.trim(),materials:find("materials").value.split("\n").map(line=>line.trim()).filter(Boolean)})
+  if (!prepared) return
+  const bindings = Object.fromEntries([...find("bindings").children].map(row=>[row.dataset.name,row.value()]))
+  command("message",0,{text:find("message").value.trim(),signature:find("signature").value,bindings})
 }
 
 const protocols = {
@@ -513,7 +631,8 @@ function citation(source) {
   if (path?.startsWith("/reports/")) return button(brainName(Number(address)) + " 的报告 ↗",()=>openReport(Number(address)),"citation")
   const number = path ? Number(address) : 0
   const key = path || source
-  return button("查看依据 " + key.split(":").at(-1) + " ↗",()=>details(number,key),"citation")
+  const label = key.replace(/^\/(arguments|results)\/@int64:\d+\//,"")
+  return button("依据 · " + label + " ↗",()=>details(number,key),"citation")
 }
 function showConversation() {
   const messages = find("messages")
@@ -522,7 +641,9 @@ function showConversation() {
   messages.replaceChildren(...snapshot.conversation.map(item=>{
     const user = item.role === "user"
     const row = element("article","",user ? "question" : "answer")
-    row.append(element("strong",user ? "你" : "主脑"),element("p",item.text))
+    row.append(element("strong",user ? "你" : "主脑"))
+    if (user && item.task) row.append(element("code",item.task.signature))
+    showDelivery(row,item,0)
     if (item.sources?.length) {
       const references = element("div","","line")
       references.append(...item.sources.map(citation))
@@ -532,10 +653,11 @@ function showConversation() {
   }))
   if (!snapshot.conversation.length) {
     const welcome = element("div","","empty")
-    welcome.append(element("strong","想让主脑做什么？"),element("p","直接提问，或附上材料让多个工作脑分别核对。"))
+    welcome.append(element("strong","想让主脑做什么？"),element("p","直接提问，或试试小说示例。历史材料需要显式绑定为读参。"))
     messages.append(welcome)
   }
-  messages.scrollTop = messages.scrollHeight
+  const last = messages.lastElementChild
+  messages.scrollTop += last.getBoundingClientRect().top - messages.getBoundingClientRect().top - 16
 }
 function workerReport(worker) {
   const card = element("article")
@@ -547,9 +669,10 @@ function workerReport(worker) {
   if (find("reportScope").value === "all") heading.append(element("small","目标 " + worker.state.goal))
   heading.append(button("运行详情 ↗",()=>details(worker.number),"plain"))
   card.append(heading,element("div",worker.mission,"muted"))
+  if (worker.state.task) card.append(element("code",worker.state.task.signature))
   if (worker.state.error) card.append(element("p",worker.state.error,"danger"))
   if (worker.report) {
-    card.append(element("p",worker.report.text))
+    showDelivery(card,worker.report,worker.number)
     if (worker.report.sources.length) {
       const evidence = element("details")
       evidence.open = Boolean(find(card.id)?.querySelector("details[open]"))
@@ -590,4 +713,5 @@ function showOutputs(principal) {
   showReports()
 }
 find("reportScope").onchange = showReports
+prepareSignature()
 poll()
