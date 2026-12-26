@@ -6,7 +6,7 @@ from itertools import groupby
 from pathlib import Path
 
 from memory import Brain, identifier, key, leaves, lock_project, parse_signature, require
-from model import Configuration, MAXIMUM_WORKERS
+from model import Configuration, IncompleteAction, MAXIMUM_WORKERS
 
 
 PROMPTS = Path(__file__).parent / "prompt"
@@ -31,14 +31,17 @@ def compile_plan(proposal, first, brain, text, available):
     goal = state["goal"]
     contract = state["task"]
     inherited = contract["inputs"] if contract else {}
-    require(proposal.keys() == {"action", "materials", "workers", "final"} and type(proposal["workers"]) is list
+    fields = {"action", "workers", "final"}
+    require(proposal.keys() == (fields if contract else fields | {"materials"}), "仅主脑提取原文，工作脑计划只提交 workers 和 final")
+    require(type(proposal["workers"]) is list
             and len(proposal["workers"]) <= MAXIMUM_WORKERS, "计划需要工作脑列表和本脑交付签名")
     require(len(proposal["workers"]) <= available, f"本目标还可创建 {available} 个工作脑")
-    require(type(proposal["materials"]) is list and len(proposal["materials"]) <= 8, "最多提取八份原文材料")
+    excerpts = [] if contract else proposal["materials"]
+    require(type(excerpts) is list and len(excerpts) <= 8, "最多提取八份原文材料")
     materials = {}
-    for item in proposal["materials"]:
+    for item in excerpts:
         require(type(item) is dict and item.keys() == {"name", "text"} and identifier(item["name"])
-                and item["name"] not in materials and item["name"] not in inherited, "材料不能覆盖已有输入")
+                and item["name"] not in materials, "原文材料名称不能重复")
         excerpt = item["text"]
         require(type(excerpt) is str and excerpt.strip() and excerpt in text, f'{item["name"]} 必须逐字摘录本脑任务原文')
         materials[item["name"]] = excerpt
@@ -69,7 +72,7 @@ def compile_plan(proposal, first, brain, text, available):
         task["providers"] = {}
         task["inputs"] = {}
         for name in names:
-            require(name in producers or name in roots, f"读参 {name} 没有来源。把取自 goal 的输入逐字摘录到 materials，或从签名中删除无来源读参。重新提交完整计划。")
+            require(name in producers or name in roots, f"读参 {name} 没有来源。只能读取已提供的材料或本级其他任务的写参。重新提交完整计划。")
             require(producers.get(name) != owner, f"子任务不能依赖本脑最终产出 {name}")
             source = producers.get(name, owner)
             task["providers"][name] = source
@@ -394,6 +397,8 @@ class Project:
                 else:
                     brain.commit("discarded", usage=usage)
         except Exception as error:
+            if isinstance(error, IncompleteAction):
+                usage = error.usage
             with self.lock:
                 if brain.state["ticket"] == ticket:
                     rejected = key("turns", ticket) + "/rejected" if proposal is not None else None

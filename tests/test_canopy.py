@@ -27,9 +27,12 @@ def decision(action, text, *sources):
     return dict(action=action, text=text, sources=list(sources))
 
 
+def subplan(final, *workers):
+    return dict(action="plan", final=final, workers=[dict(signature=signature, text=text) for signature, text in workers])
+
+
 def plan(final="rwfunc 回答() -> (答复)", *workers, **materials):
-    return dict(action="plan", final=final, workers=[dict(signature=signature, text=text) for signature, text in workers],
-                materials=[dict(name=name, text=text) for name, text in materials.items()])
+    return dict(subplan(final, *workers), materials=[dict(name=name, text=text) for name, text in materials.items()])
 
 
 def publish(context, value):
@@ -212,9 +215,9 @@ class Run(unittest.TestCase):
             if "plan" in context["actions"]:
                 self.assertEqual(context["materials"], {"章节/":original})
                 if mission == "总编":
-                    return plan("rwfunc 定稿() -> (inplace 章节/)", ("rwfunc 复审() -> (inplace 章节/)", "复审"))
+                    return subplan("rwfunc 定稿() -> (inplace 章节/)", ("rwfunc 复审() -> (inplace 章节/)", "复审"))
                 if mission == "复审":
-                    return plan("rwfunc 初改(意见) -> (inplace 章节/)", ("rwfunc 初审(章节/) -> (意见)", "初审"))
+                    return subplan("rwfunc 初改(意见) -> (inplace 章节/)", ("rwfunc 初审(章节/) -> (意见)", "初审"))
                 return publish(context, "修订序章")
             if mission == "复审":
                 self.assertEqual(context["materials"], {"意见":"修订序章","章节/":original})
@@ -276,7 +279,7 @@ class Run(unittest.TestCase):
                 overlap.wait(3)
                 return publish(context, next(iter(context["materials"].values())))
             if "plan" in context["actions"]:
-                return plan(f"rwfunc 整理(草稿) -> ({mission}稿)", (f"rwfunc 摘录({mission}) -> (草稿)", "摘录"))
+                return subplan(f"rwfunc 整理(草稿) -> ({mission}稿)", (f"rwfunc 摘录({mission}) -> (草稿)", "摘录"))
             return publish(context, context["materials"]["草稿"])
 
         project = self.open(choose)
@@ -294,10 +297,10 @@ class Run(unittest.TestCase):
                     project.value(reader, f"{target.number}:" + ROLE)
 
     def test_nested_plan_cannot_expand_its_contract(self):
-        attempts = [plan("rwfunc 交付(草稿) -> (改名)", ("rwfunc 写作() -> (草稿)", "写作")),
-                    plan("rwfunc 交付(草稿) -> (交稿)", ("rwfunc 写作(秘密) -> (草稿)", "写作")),
+        attempts = [subplan("rwfunc 交付(草稿) -> (改名)", ("rwfunc 写作() -> (草稿)", "写作")),
+                    subplan("rwfunc 交付(草稿) -> (交稿)", ("rwfunc 写作(秘密) -> (草稿)", "写作")),
                     plan("rwfunc 交付(草稿) -> (交稿)", ("rwfunc 写作() -> (草稿)", "写作"), 原文="写作"),
-                    plan("rwfunc 交付(草稿) -> (交稿)", ("rwfunc 写作(草稿二) -> (草稿)", "一"),
+                    subplan("rwfunc 交付(草稿) -> (交稿)", ("rwfunc 写作(草稿二) -> (草稿)", "一"),
                          ("rwfunc 修订(草稿) -> (草稿二)", "二"))]
         def choose(instruction, context):
             if context["actions"] == ["plan"]:
@@ -320,7 +323,7 @@ class Run(unittest.TestCase):
             if context["actions"] == ["plan"]:
                 return reviews()
             if context["goal"] == "one":
-                return plan("rwfunc 汇总(材料) -> (甲)", ("rwfunc 采集() -> (材料)", "采集"))
+                return subplan("rwfunc 汇总(材料) -> (甲)", ("rwfunc 采集() -> (材料)", "采集"))
             if context["goal"] == "采集":
                 entered.set()
                 release.wait(4)
@@ -343,7 +346,7 @@ class Run(unittest.TestCase):
             if context["actions"] == ["plan"]:
                 return plan("rwfunc 答复(成果) -> (答复)", ("rwfunc 处理() -> (成果)", "拆分"))
             if "plan" in context["actions"]:
-                return plan("rwfunc 汇总(下一项) -> (成果)", ("rwfunc 执行() -> (下一项)", "最后一层"))
+                return subplan("rwfunc 汇总(下一项) -> (成果)", ("rwfunc 执行() -> (下一项)", "最后一层"))
             return publish(context, "完成")
         self.open(choose, worker_limit=2, parallel=1)
         self.send("message", text="分层汇总")
@@ -642,6 +645,27 @@ class Run(unittest.TestCase):
         self.assertEqual([event["changes"]["model"]["model"] for event in snapshot["events"]
                           if event["action"] == "inference"], ["qwen2.5-coder:7b", "replacement"])
 
+    def test_claude_plan_truncation_keeps_usage_without_delegating(self):
+        self.project = Project(self.root)
+        self.addCleanup(self.project.close)
+        settings = dict(format="claude", model="test", baseUrl="https://provider.invalid/v1")
+        self.project.configure(dict(models={"test":settings}, principal="test", defaultWorker="test", workbenches={}))
+        with patch("model.http.client.HTTPSConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps(dict(stop_reason="max_tokens", content=[],
+                                                         usage=dict(input_tokens=133, output_tokens=4096)))
+            self.send("message", text="分工")
+            snapshot = self.settled()
+            request = json.loads(connection.return_value.request.call_args.args[2])
+            self.assertEqual(request["tool_choice"], dict(type="tool", name="plan", disable_parallel_tool_use=True))
+            self.assertEqual(request["tools"][0]["input_schema"]["properties"].keys(), {"workers","materials","final"})
+            event = snapshot["events"][-1]
+            self.assertEqual(event["action"], "interrupted")
+            self.assertIn("max_tokens", event["changes"]["error"])
+            self.assertEqual(event["usage"]["output"], 4096)
+            self.assertEqual(len(snapshot["brains"]), 1)
+
     def test_mixed_protocols_and_workbench_reuse(self):
         requests = []
 
@@ -655,8 +679,9 @@ class Run(unittest.TestCase):
                 else:
                     proposal = publish(context, "done" if "reply" in context["actions"] else context["goal"])
                 if self.path == "/v1/messages":
-                    result = dict(stop_reason="tool_use", usage=dict(input_tokens=11, output_tokens=2),
-                                  content=[dict(type="tool_use", name="canopy_action", input=dict(decision=proposal))])
+                    usage = dict(input_tokens=5, cache_read_input_tokens=4, cache_creation_input_tokens=2, output_tokens=2)
+                    result = dict(stop_reason="tool_use", usage=usage,
+                                  content=[dict(type="tool_use", name=proposal.pop("action"), input=proposal)])
                 else:
                     message = dict(content=json.dumps(dict(decision=proposal)))
                     result = dict(choices=[dict(message=message, finish_reason="stop")],
@@ -699,8 +724,11 @@ class Run(unittest.TestCase):
                 self.assertEqual(headers["x-api-key"], "reader-secret")
                 self.assertNotIn("Authorization", headers)
                 self.assertTrue(body["system"])
-                self.assertTrue(body["tool_choice"]["disable_parallel_tool_use"])
-                self.assertIn("decision", body["tools"][0]["input_schema"]["properties"])
+                self.assertEqual(body["tool_choice"], dict(type="any", disable_parallel_tool_use=True))
+                tools = {tool["name"]: tool["input_schema"]["properties"] for tool in body["tools"]}
+                self.assertEqual(set(tools["report"]), {"outputs", "sources"})
+                self.assertEqual(set(tools["plan"]), {"workers", "final"})
+                self.assertEqual(body["max_tokens"], 4096)
             else:
                 self.assertEqual(path, "/v1/chat/completions")
                 self.assertEqual(headers["Authorization"], "Bearer " + name + "-secret")
@@ -709,28 +737,35 @@ class Run(unittest.TestCase):
                 self.assertTrue(body["response_format"]["json_schema"]["strict"])
 
     @unittest.skipUnless(os.environ.get("CANOPY_OPENAI_PORT"), "Set CANOPY_OPENAI_PORT to exercise a real model")
-    def test_real_model(self):
-        self.project = Project(self.root)
-        data = self.project.configuration.public()
-        data["models"]["本地 Qwen"]["baseUrl"] = "http://127.0.0.1:" + os.environ["CANOPY_OPENAI_PORT"] + "/v1"
-        self.project.configure(data)
-        self.addCleanup(self.project.close)
-        self.assertGreater(self.project.configuration.for_workbench(0).test()["output"], 0)
+    def test_real_openai_model(self):
+        self.verify_model(dict(format="openai", model="qwen2.5-coder:7b",
+                               baseUrl="http://127.0.0.1:" + os.environ["CANOPY_OPENAI_PORT"] + "/v1"))
+
+    @unittest.skipUnless(os.environ.get("CANOPY_CLAUDE_MODEL"), "Set CANOPY_CLAUDE_MODEL to exercise a real model")
+    def test_real_claude_model(self):
+        self.verify_model(dict(format="claude", model=os.environ["CANOPY_CLAUDE_MODEL"],
+                               baseUrl=os.environ["ANTHROPIC_BASE_URL"].rstrip("/") + "/v1",
+                               apiKey=os.environ["ANTHROPIC_AUTH_TOKEN"]))
+
+    def verify_model(self, settings):
+        configuration = Configuration(dict(models={"test": settings}, principal="test", defaultWorker="test", workbenches={}))
+        self.assertGreater(configuration.for_workbench(0).test()["output"], 0)
         for text, expected, parent in [
                 ("一批货物颜色为蓝色，数量是 17 件。分别独立核对颜色和数量，再合并两项结果写一句验收结论。", ["蓝","17"], 0),
                 ("铜钥匙刻着37，灯塔明信片没有邮戳。先分别整理两条线索，再合并成一个线索目录，各自一个子路径。", ["37","邮戳"], 0),
                 ("货物颜色为蓝色，货物数量为17件。请主脑只委派一个验收主管，主管必须再派两个下级工作脑分别核对颜色和数量，然后汇总验收结论。主脑根据主管的结论写一句话。", ["蓝","17"], 1)]:
             with self.subTest(text=text), tempfile.TemporaryDirectory() as folder:
-                self.project.configuration.save(Path(folder))
                 project = Project(Path(folder))
                 try:
+                    project.configuration = configuration
                     project.command("message", 0, "request", 0, text=text)
                     deadline = time.monotonic() + 600
                     while project.snapshot()["running"]:
                         self.assertLess(time.monotonic(), deadline)
                         time.sleep(0.2)
                     snapshot = project.snapshot()
-                    self.assertEqual([brain["state"]["mode"] for brain in snapshot["brains"]], ["completed"] * (parent+3))
+                    self.assertEqual([brain["state"]["mode"] for brain in snapshot["brains"]], ["completed"] * (parent+3),
+                                     [brain["state"].get("error") for brain in snapshot["brains"]])
                     children = snapshot["brains"][-2:]
                     self.assertEqual([child["ancestors"][-1] for child in children], [parent,parent])
                     answer = snapshot["conversation"][-1]
@@ -742,7 +777,8 @@ class Run(unittest.TestCase):
                         self.assertTrue(name.endswith("/"))
                         self.assertEqual(len(answer["outputs"][name]), 2)
                     events = snapshot["events"]
-                    starts = [event["time"] for event in events if event["action"] == "inference" and event["brain"] > parent]
+                    starts = [next(event["time"] for event in events if event["action"] == "inference"
+                                   and event["brain"] == child["number"]) for child in children]
                     reports = [event["time"] for event in events if event["action"] == "report" and event["brain"] > parent]
                     self.assertLess(max(starts), min(reports))
                     self.assertGreaterEqual(next(event["time"] for event in reversed(events)

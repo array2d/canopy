@@ -23,31 +23,33 @@ def references(paths, minimum=0):
     return dict(type="array", items=dict(type="string", enum=paths), minItems=minimum, maxItems=8)
 
 
-def response_schema(context):
+def action_parameters(context):
     text = dict(type="string", minLength=1)
-    if "plan" in context["actions"]:
-        workers = dict(type="array", items=record(signature=text, text=text), maxItems=MAXIMUM_WORKERS)
+    workers = dict(type="array", items=record(signature=text, text=text), maxItems=MAXIMUM_WORKERS)
+    if context["actions"] == ["plan"]:
         materials = dict(type="array", items=record(name=text, text=text), maxItems=8)
-        planning = record(action=dict(type="string", enum=["plan"]), materials=materials, workers=workers, final=text)
-        if context["actions"] == ["plan"]:
-            return record(decision=planning)
-    materials = list(context["materials"])
-    visible = materials + list(context["observations"])
-    alternatives = []
+        return dict(plan=dict(materials=materials, workers=workers, final=text))
+    visible = list(context["materials"]) + list(context["observations"])
+    parameters = {}
     for name in context["actions"]:
-        action = dict(type="string", enum=[name])
         if name == "plan":
-            alternatives.append(planning)
+            parameters[name] = dict(workers=workers, final=text)
         elif name in ("inspect", "read"):
             choices = context["inspectable"] if name == "inspect" else context["readable"]
-            alternatives.append(record(action=action, sources=references(choices, 1)))
+            parameters[name] = dict(sources=references(choices, 1))
         elif name in ("reply", "report"):
             directory = dict(type="array", items=record(path=text, text=text), minItems=1)
             outputs = record(**{item: directory if item.endswith("/") else text for item in context["writes"]})
-            alternatives.append(record(action=action, outputs=outputs, sources=references(visible, int(bool(visible)))))
+            parameters[name] = dict(outputs=outputs, sources=references(visible, int(bool(visible))))
         else:
-            alternatives.append(record(action=action, text=text, sources=references(visible)))
-    return record(decision=dict(anyOf=alternatives))
+            parameters[name] = dict(text=text, sources=references(visible))
+    return parameters
+
+
+class IncompleteAction(ValueError):
+    def __init__(self, reason, usage):
+        super().__init__(f'模型未完整提交动作，停止原因 {reason}')
+        self.usage = usage
 
 
 class Model:
@@ -74,23 +76,26 @@ class Model:
     def complete(self, instruction, context):
         messages = [dict(role="system", content=instruction), dict(role="user", content=encode(context))]
         require(len(encode(messages).encode()) < 7200, "Context exceeds the input budget")
-        schema = response_schema(context)
-        output_limit = 2048 if "plan" in context["actions"] else 768
+        parameters = action_parameters(context)
         protocol = self.identity["format"]
         headers = {"Content-Type": "application/json"}
         if protocol == "openai":
             if self.secret:
                 headers["Authorization"] = "Bearer " + self.secret
+            alternatives = [record(action=dict(type="string", enum=[name]), **fields) for name, fields in parameters.items()]
+            schema = record(decision=alternatives[0] if len(alternatives) == 1 else dict(anyOf=alternatives))
             output = dict(type="json_schema", json_schema=dict(name="canopy_action", strict=True, schema=schema))
             request = dict(model=self.identity["model"], messages=messages, response_format=output,
-                           max_tokens=output_limit, temperature=0)
+                           max_tokens=2048 if "plan" in parameters else 768, temperature=0)
         else:
             headers["anthropic-version"] = "2023-06-01"
             if self.secret:
                 headers["x-api-key"] = self.secret
-            tool = dict(name="canopy_action", description="提交本轮所选的唯一动作", input_schema=schema)
-            request = dict(model=self.identity["model"], system=instruction, messages=messages[1:], max_tokens=output_limit,
-                           tools=[tool], tool_choice=dict(type="tool", name=tool["name"], disable_parallel_tool_use=True))
+            tools = [dict(name=name, description=f"提交 {name} 动作", input_schema=record(**fields))
+                     for name, fields in parameters.items()]
+            choice = dict(type="tool", name=tools[0]["name"]) if len(tools) == 1 else dict(type="any")
+            request = dict(model=self.identity["model"], system=instruction, messages=messages[1:], max_tokens=4096,
+                           tools=tools, tool_choice=dict(choice, disable_parallel_tool_use=True))
         connection = http.client.HTTPSConnection if self.address.scheme == "https" else http.client.HTTPConnection
         started = time.monotonic_ns()
         with closing(connection(self.address.hostname, self.address.port, timeout=240)) as client:
@@ -99,18 +104,22 @@ class Model:
             require(response.status == 200, f"{protocol} 请求失败，HTTP {response.status}")
             result = json.load(response)
         usage = result["usage"]
+        counts = dict(self.identity, milliseconds=(time.monotonic_ns() - started) // 1000000)
         if protocol == "openai":
             choice, = result["choices"]
-            require(choice["finish_reason"] == "stop", "OpenAI 未完整返回动作")
+            counts.update(input=usage["prompt_tokens"], output=usage["completion_tokens"])
+            if choice["finish_reason"] != "stop":
+                raise IncompleteAction(choice["finish_reason"], counts)
             decision = json.loads(choice["message"]["content"])["decision"]
-            counts = dict(input=usage["prompt_tokens"], output=usage["completion_tokens"])
         else:
-            require(result["stop_reason"] == "tool_use", "Claude 未返回工具调用")
+            counts.update(input=usage["input_tokens"] + usage.get("cache_read_input_tokens", 0)
+                          + usage.get("cache_creation_input_tokens", 0), output=usage["output_tokens"])
+            if result["stop_reason"] != "tool_use":
+                raise IncompleteAction(result["stop_reason"], counts)
             action, = [entry for entry in result["content"] if entry["type"] == "tool_use"]
-            require(action["name"] == "canopy_action", "Claude 返回了未知工具")
-            decision = action["input"]["decision"]
-            counts = dict(input=usage["input_tokens"], output=usage["output_tokens"])
-        return decision, dict(self.identity, **counts, milliseconds=(time.monotonic_ns() - started) // 1000000)
+            require(action["name"] in parameters, "Claude 返回了未授权工具")
+            decision = dict(action=action["name"], **action["input"])
+        return decision, counts
 
     def test(self):
         context = dict(actions=["reply"], goal="回复 OK", signature="rwfunc 测试() -> (答复)", writes=["答复"],
