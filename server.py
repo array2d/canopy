@@ -1,4 +1,5 @@
 import argparse
+import http.client
 import json
 import os
 import secrets
@@ -11,7 +12,7 @@ import kvspace
 
 from agent_loop import Project
 from memory import encode, require
-from model import Ollama
+from model import Model
 
 
 SITE = Path(__file__).parent / "site"
@@ -51,10 +52,20 @@ class Panel(BaseHTTPRequestHandler):
             if not authorized:
                 return self.send(403, b'{"error":"Session required"}')
             project = self.server.project
-            if write and location.path == "/command":
+            if write:
                 size = int(self.headers["Content-Length"])
-                require(0 < size <= 16384, "Request too large")
-                project.command(**json.loads(self.rfile.read(size)))
+                require(0 < size <= (65536 if location.path == "/configuration" else 16384), "Request too large")
+                data = json.loads(self.rfile.read(size))
+            if location.path == "/configuration":
+                result = project.configure(data) if write else project.configuration.public()
+            elif write and location.path == "/test-model":
+                model = Model(data["name"], project.configuration.resolve(data["settings"]))
+                try:
+                    result = model.test()
+                except (OSError, http.client.HTTPException):
+                    return self.send(502, encode(dict(error="连接失败，请检查接口地址和网络")).encode())
+            elif write and location.path == "/command":
+                project.command(**data)
                 result = project.snapshot()
             elif not write and location.path == "/snapshot":
                 result = project.snapshot()
@@ -65,6 +76,8 @@ class Panel(BaseHTTPRequestHandler):
                 return self.send(404, b'{"error":"Unknown resource"}')
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             return self.send(400, encode(dict(error=str(error))).encode())
+        except OSError:
+            return self.send(500, encode(dict(error="无法读写项目目录")).encode())
         self.send(200, encode(result).encode())
 
     def do_GET(self):
@@ -85,12 +98,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path.home() / ".canopy" / "project")
     parser.add_argument("--port", type=int, default=8796)
-    parser.add_argument("--ollama-port", type=int, default=11434)
-    parser.add_argument("--model", default="qwen2.5-coder:7b")
     parser.add_argument("--parallel", type=int, choices=range(1, 9), default=3)
     options = parser.parse_args()
     kvspace.configure(os.environ["KVSPACE_LIBRARY_DIR"])
-    project = Project(options.root, Ollama(options.model, options.ollama_port), options.parallel)
+    project = Project(options.root, options.parallel)
     try:
         with serve(project, options.port) as server:
             print(f"Canopy http://127.0.0.1:{server.server_port}", flush=True)

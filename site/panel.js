@@ -100,6 +100,8 @@ function people() {
     const row = button("", () => choose(latest(member.number)), member.number ? "row" : "row primary", member.number === brain.number)
     const identity = element("span")
     identity.append(element("strong",brainName(member.number)))
+    const model = member.state.mode === "running" || member.number && !active(member) ? member.state.model : snapshot.models[member.workbench]
+    if (model) identity.append(element("div",(member.number ? "工作台 " + member.workbench + " · " : "") + model.name,"muted"))
     if (member.number) identity.append(element("div",member.mission,"muted mission"))
     row.append(identity,element("small",status(member)))
     return row
@@ -189,6 +191,7 @@ async function inspect() {
     content.append(element("code",path))
     if (typeof value === "string" || value.text) content.append(element("p",value.text || value))
     else content.append(element("pre",JSON.stringify(value,null,2)))
+    if (event.changes.model) content.append(element("small",event.changes.model.name + " · " + event.changes.model.model))
     if (event.usage) content.append(element("small",event.usage.model + " · 输入 " + event.usage.input + " · 输出 " + event.usage.output + " 词元"))
     if (value.sources?.length) {
       content.append(element("h3","引用来源"))
@@ -212,18 +215,17 @@ async function inspect() {
 }
 function render() {
   const principal = snapshot.brains[0]
+  find("model").textContent = "主脑 · " + snapshot.models[0].model
+  if (!find("configuration").hidden) return showWorkers()
+  find("freeze").disabled = pending
+  find("freeze").textContent = frozen() ? "恢复全部" : "暂停全部"
+  if (!find("outputs").hidden) return showOutputs(principal)
   const usage = snapshot.events.reduce((total,event)=>total+(event.usage ? event.usage.input+event.usage.output : 0),0)
   find("title").textContent = principal.mission || "向主脑提出第一个问题"
   find("state").textContent = frozen() ? "全局暂停" : status(principal)
   find("metrics").textContent = snapshot.running.length + " 个在途调用 · " + usage.toLocaleString() + " 已结算词元 · " + snapshot.events.length + " 条事件"
-  find("model").textContent = snapshot.model
-  find("freeze").disabled = pending
-  find("freeze").textContent = frozen() ? "恢复全部" : "暂停全部"
   find("follow").textContent = tracking ? "正在跟随" : "跟随最新"
   find("follow").disabled = tracking || permissions
-  find("monitor").setAttribute("aria-pressed",String(!permissions))
-  find("permissions").setAttribute("aria-pressed",String(permissions))
-  find("warning").textContent = active(principal) ? "新消息将关闭旧目标的未完成委派" : ""
   people()
   timeline()
   inspect().catch(error=>notice(error.message))
@@ -232,23 +234,13 @@ function update(value) {
   find("health").textContent = "已连接"
   find("health").className = ""
   find("send").disabled = pending
-  if (snapshot && snapshot.events.length === value.events.length && snapshot.running.join() === value.running.join()) return
-  const changed = !snapshot || snapshot.conversation.length !== value.conversation.length
+  if (snapshot && snapshot.events.length === value.events.length && snapshot.running.join() === value.running.join()
+      && JSON.stringify(snapshot.models) === JSON.stringify(value.models)) return
+  const first = !snapshot
   snapshot = value
   if (tracking) selectEvent(snapshot.events.at(-1))
-  if (changed) {
-    const messages = find("messages")
-    messages.replaceChildren(...snapshot.conversation.map(item => {
-      const row = element("div","",item.role === "user" ? "" : "primary")
-      const body = element("div")
-      body.append(element("p",item.text))
-      for (const source of item.sources || []) body.append(referenceLink(0,source))
-      row.append(element("strong",item.role === "user" ? "你" : "主脑"),body)
-      return row
-    }))
-    messages.scrollTop=messages.scrollHeight
-  }
-  render()
+  if (first) showView()
+  else render()
 }
 async function command(action,number,fields={}) {
   if (pending) return
@@ -261,7 +253,7 @@ async function command(action,number,fields={}) {
     if (action==="message") {
       find("composer").reset()
       find("sharing").open=false
-      permissions=false
+      find("reportScope").value="current"
       tracking=true
       prompts=false
     }
@@ -274,7 +266,7 @@ async function command(action,number,fields={}) {
     find("freeze").disabled=false
   }
 }
-async function poll() {
+async function pollOnce() {
   const start=generation
   try {
     if (!pending) {
@@ -284,16 +276,16 @@ async function poll() {
   } catch (error) {
     find("health").textContent=error.message
     find("health").className="error"
-  } finally {
-    setTimeout(poll,1200)
   }
+}
+async function poll() {
+  await pollOnce()
+  setTimeout(poll,1200)
 }
 find("freeze").onclick=()=>command(frozen()?"thaw":"freeze",0)
 find("follow").onclick=()=>{tracking=true; selectEvent(snapshot.events.at(-1)); render()}
 find("details").onclick=()=>{prompts=false;render()}
 find("prompts").onclick=()=>{prompts=true;tracking=false;render()}
-find("monitor").onclick=()=>{permissions=false;render()}
-find("permissions").onclick=()=>{permissions=true;tracking=false;prompts=false;render()}
 find("example").onclick=()=>{
   find("message").value="请先分别委派两个工作脑，一个核对正确性，另一个核对默认加速比。拿到两份报告后判断能否替换默认实现。要求前向和梯度均通过，相对默认配置至少加速 1.10 倍。请引用两份报告。"
   find("materials").value="正确性记录：前向通过，梯度通过。\n计时记录：默认配置 100 微秒，候选 96 微秒，相对默认配置加速比 1.04167 倍。"
@@ -303,4 +295,299 @@ find("composer").onsubmit=event=>{
   event.preventDefault()
   command("message",0,{text:find("message").value.trim(),materials:find("materials").value.split("\n").map(line=>line.trim()).filter(Boolean)})
 }
+
+const protocols = {
+  openai:{title:"OpenAI",address:"https://api.openai.com/v1",suffix:"/chat/completions",example:"gpt-4.1-mini"},
+  claude:{title:"Claude",address:"https://api.anthropic.com/v1",suffix:"/messages",example:"claude-sonnet-4-6"}
+}
+let profiles = []
+let routes = []
+let editing
+let dirty = false
+let locked = false
+let testSequence = 0
+
+function saveStatus(message, failure=false) {
+  find("saveResult").textContent = message
+  find("saveResult").className = failure ? "danger" : ""
+  find("resetModels").disabled = locked
+  find("saveModels").disabled = locked || !dirty
+  document.querySelector(".settings").inert = locked
+}
+function changed() {
+  dirty = true
+  saveStatus("尚未保存")
+}
+function showWorkers() {
+  const goal = snapshot.brains[0].state.goal
+  const workers = snapshot.brains.filter(brain=>brain.number && brain.state.goal === goal)
+  document.querySelectorAll("#assignments small").forEach((node,index)=>{
+    const worker = workers.find(brain=>brain.workbench === index+1)
+    node.textContent = worker ? brainName(worker.number) : ""
+  })
+}
+function showRoutes() {
+  const labels = ["主脑","默认工作脑",...routes.slice(2).map((_,index)=>"工作台 " + (index+1))]
+  find("assignments").replaceChildren(...routes.map((profile,index)=>{
+    const row = element("label")
+    const heading = element("span",labels[index])
+    const select = element("select")
+    select.setAttribute("aria-label",labels[index])
+    if (index >= 2) {
+      heading.append(element("small"))
+      select.add(new Option("默认 · " + routes[1].name,""))
+    }
+    profiles.forEach((item,number)=>select.add(new Option(item.name || "未命名",number)))
+    select.value = profile ? String(profiles.indexOf(profile)) : ""
+    select.onchange = ()=>{
+      routes[index] = select.value === "" ? null : profiles[select.value]
+      changed()
+      showProfiles()
+      if (index === 1) showRoutes()
+    }
+    row.append(heading,select)
+    return row
+  }))
+  showWorkers()
+}
+function showProfiles() {
+  find("profiles").replaceChildren(...profiles.map(profile=>{
+    const row = button("",()=>edit(profile),"row",editing === profile)
+    const label = element("span")
+    label.append(element("strong",profile.name || "未命名"),element("div",profile.model || "待填写标识","muted"))
+    row.append(label,element("small",protocols[profile.format].title))
+    return row
+  }))
+  const assigned = routes.includes(editing)
+  find("removeModel").disabled = assigned
+  find("removeModel").title = assigned ? "先将使用它的主脑或工作台切换到其他模型" : ""
+}
+function preview() {
+  const protocol = protocols[editing.format]
+  for (const format of Object.keys(protocols)) find(format).setAttribute("aria-pressed",String(format === editing.format))
+  find("baseUrl").placeholder = protocol.address
+  find("endpoint").textContent = "POST " + (editing.baseUrl || protocol.address).replace(/\/+$/,"") + protocol.suffix
+  find("identifier").placeholder = protocol.example
+  find("secret").placeholder = editing.keyFrom && !editing.clear ? "已保存，留空保留" : "无鉴权的本地服务可留空"
+  find("clearSecret").parentElement.hidden = !editing.keyFrom || Boolean(editing.apiKey)
+  testSequence++
+  find("testResult").textContent = ""
+  find("testModel").disabled = false
+}
+function edit(profile) {
+  editing = profile
+  find("profileName").value = profile.name
+  find("baseUrl").value = profile.baseUrl
+  find("identifier").value = profile.model
+  find("secret").value = profile.apiKey || ""
+  find("clearSecret").checked = Boolean(profile.clear)
+  preview()
+  showProfiles()
+  showRoutes()
+}
+function settings(profile) {
+  const {format,baseUrl,model,keyFrom,apiKey,clear} = profile
+  const credential = apiKey ? {apiKey} : {keyFrom:clear ? "" : keyFrom}
+  return {format,baseUrl,model,...credential}
+}
+function configuration() {
+  const models = Object.fromEntries(profiles.map(profile=>[profile.name,settings(profile)]))
+  if (Object.keys(models).length !== profiles.length) throw new Error("配置名称不能重复")
+  const workbenches = {}
+  routes.slice(2).forEach((profile,index)=>{if (profile) workbenches[index+1]=profile.name})
+  return {models,principal:routes[0].name,defaultWorker:routes[1].name,workbenches}
+}
+async function synchronize(save) {
+  locked = true
+  saveStatus(save ? "保存中…" : "读取中…")
+  try {
+    const data = await request("/configuration",save ? configuration() : undefined)
+    profiles = Object.entries(data.models).map(([name,fields])=>({name,...fields}))
+    const lookup = name=>profiles.find(profile=>profile.name === name)
+    routes = [lookup(data.principal),lookup(data.defaultWorker),...snapshot.models.slice(1).map((_,index)=>lookup(data.workbenches[index+1]))]
+    edit(lookup(editing?.name) || routes[0])
+    dirty = false
+    locked = false
+    saveStatus(save ? "已保存" : "")
+    if (save) pollOnce()
+  } catch (error) {
+    locked = false
+    saveStatus(error.message,true)
+  }
+}
+for (const [field,property] of Object.entries({profileName:"name",baseUrl:"baseUrl",identifier:"model",secret:"apiKey",clearSecret:"clear"})) {
+  find(field).oninput = event=>{
+    if (property === "baseUrl") find("secret").value = editing.apiKey = ""
+    editing[property] = property === "clear" ? event.target.checked : event.target.value.trim()
+    changed()
+    preview()
+    if (property === "name" || property === "model") showProfiles()
+    if (property === "name") showRoutes()
+  }
+}
+for (const format of Object.keys(protocols)) {
+  find(format).onclick = ()=>{
+    if (editing.format === format) return
+    if (editing.baseUrl === protocols[editing.format].address) editing.baseUrl = protocols[format].address
+    editing.apiKey = ""
+    editing.format = format
+    changed()
+    edit(editing)
+  }
+}
+find("addModel").onclick = ()=>{
+  const profile = {name:"新模型 " + (profiles.length+1),format:"openai",baseUrl:protocols.openai.address,model:""}
+  profiles.push(profile)
+  changed()
+  edit(profile)
+  find("profileName").focus()
+  find("profileName").select()
+}
+find("removeModel").onclick = ()=>{
+  profiles.splice(profiles.indexOf(editing),1)
+  changed()
+  edit(routes[0])
+}
+find("resetModels").onclick = ()=>synchronize(false)
+find("saveModels").onclick = ()=>synchronize(true)
+find("testModel").onclick = async ()=>{
+  const sequence = ++testSequence
+  const result = find("testResult")
+  find("testModel").disabled = true
+  result.className = ""
+  result.textContent = "正在请求模型…"
+  try {
+    const usage = await request("/test-model",{name:editing.name,settings:settings(editing)})
+    if (sequence === testSequence) result.textContent = "连接成功 · " + usage.milliseconds + " 毫秒"
+  } catch (error) {
+    if (sequence === testSequence) {
+      result.className = "danger"
+      result.textContent = error.message
+    }
+  } finally {
+    if (sequence === testSequence) find("testModel").disabled = false
+  }
+}
+function showView() {
+  if (!snapshot) return
+  const route = location.hash.slice(1)
+  const page = pages.includes(route) ? route : "home"
+  const home = page === "home"
+  permissions = page === "permissions"
+  if (permissions) {
+    tracking = false
+    prompts = false
+  }
+  find("outputs").hidden = !home
+  find("workspace").hidden = page !== "monitor" && !permissions
+  find("configuration").hidden = page !== "models"
+  find(home ? "conversationControls" : "monitorControls").append(find("freeze"))
+  for (const name of pages) find(name).setAttribute("aria-pressed",String(name === page))
+  find("location").textContent = snapshot.configurationPath
+  if (page === "models" && !dirty && !locked) synchronize(false)
+  render()
+}
+const pages = ["home","monitor","permissions","models"]
+for (const name of pages) find(name).onclick = ()=>{location.hash=name}
+window.addEventListener("hashchange",showView)
+window.addEventListener("beforeunload",event=>{if (dirty) event.preventDefault()})
+
+function details(number,path) {
+  tracking = false
+  prompts = false
+  if (path) selectEvent(snapshot.events.find(event=>event.brain === number && event.keys.includes(path)),path)
+  else selectEvent(latest(number))
+  location.hash = "monitor"
+}
+function openReport(number) {
+  if (snapshot.brains[number].state.goal !== snapshot.brains[0].state.goal) {
+    find("reportScope").value = "all"
+    showReports()
+  }
+  const report = find("worker-" + number)
+  report.focus({preventScroll:true})
+  report.scrollIntoView({block:"nearest",behavior:"smooth"})
+}
+function citation(source) {
+  const [address,path] = source.split(/:(?=\/)/)
+  if (path?.startsWith("/reports/")) return button(brainName(Number(address)) + " 的报告 ↗",()=>openReport(Number(address)),"citation")
+  const number = path ? Number(address) : 0
+  const key = path || source
+  return button("查看依据 " + key.split(":").at(-1) + " ↗",()=>details(number,key),"citation")
+}
+function showConversation() {
+  const messages = find("messages")
+  if (messages.dataset.count === String(snapshot.conversation.length)) return
+  messages.dataset.count = snapshot.conversation.length
+  messages.replaceChildren(...snapshot.conversation.map(item=>{
+    const user = item.role === "user"
+    const row = element("article","",user ? "question" : "answer")
+    row.append(element("strong",user ? "你" : "主脑"),element("p",item.text))
+    if (item.sources?.length) {
+      const references = element("div","","line")
+      references.append(...item.sources.map(citation))
+      row.append(references)
+    }
+    return row
+  }))
+  if (!snapshot.conversation.length) {
+    const welcome = element("div","","empty")
+    welcome.append(element("strong","想让主脑做什么？"),element("p","直接提问，或附上材料让多个工作脑分别核对。"))
+    messages.append(welcome)
+  }
+  messages.scrollTop = messages.scrollHeight
+}
+function workerReport(worker) {
+  const card = element("article")
+  card.id = "worker-" + worker.number
+  card.tabIndex = -1
+  const heading = element("div","","line")
+  heading.append(element("strong",brainName(worker.number)),element("span",status(worker),"badge"))
+  if (worker.state.model) heading.append(element("small",worker.state.model.name))
+  if (find("reportScope").value === "all") heading.append(element("small","目标 " + worker.state.goal))
+  heading.append(button("运行详情 ↗",()=>details(worker.number),"plain"))
+  card.append(heading,element("div",worker.mission,"muted"))
+  if (worker.state.error) card.append(element("p",worker.state.error,"danger"))
+  if (worker.report) {
+    card.append(element("p",worker.report.text))
+    if (worker.report.sources.length) {
+      const evidence = element("details")
+      evidence.open = Boolean(find(card.id)?.querySelector("details[open]"))
+      evidence.append(element("summary","引用依据 · " + worker.report.sources.length))
+      for (const source of worker.report.sources) {
+        const content = element("div")
+        const read = async ()=>{
+          const {value} = await request("/node?" + new URLSearchParams({brain:worker.number,path:source}))
+          content.append(element("p",typeof value === "string" ? value : value.text),button("查看记录 ↗",()=>details(worker.number,source),"plain"))
+        }
+        evidence.addEventListener("toggle",()=>{if (evidence.open) read().catch(error=>notice(error.message))},{once:true})
+        evidence.append(content)
+      }
+      card.append(evidence)
+    }
+  }
+  return card
+}
+function showReports() {
+  const reports = find("reports")
+  const all = find("reportScope").value === "all"
+  const workers = snapshot.brains.slice(1).filter(worker=>all || worker.state.goal === snapshot.brains[0].state.goal)
+  workers.sort((left,right)=>right.state.goal-left.state.goal)
+  reports.replaceChildren(...workers.map(workerReport))
+  if (!workers.length) reports.append(element("div","主脑委派任务后，工作脑的报告和引用依据会显示在这里。","empty"))
+}
+function showOutputs(principal) {
+  find("conversationState").textContent = frozen() ? "全局暂停" : status(principal)
+  find("warning").textContent = active(principal) ? "新消息将关闭旧目标的未完成委派" : ""
+  const activity = find("activity")
+  activity.replaceChildren()
+  if (active(principal)) {
+    activity.append(element("span",principal.state.error || status(principal),principal.state.error ? "danger" : "muted"))
+    if (principal.state.paused) activity.append(button("恢复主脑",()=>command("resume",0)))
+    activity.append(button("运行详情 ↗",()=>details(0),"plain"))
+  }
+  showConversation()
+  showReports()
+}
+find("reportScope").onchange = showReports
 poll()

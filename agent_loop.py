@@ -4,12 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from memory import Brain, encode, key, lock_project, require
+from model import Configuration, MAXIMUM_WORKERS
 
 
 PROMPTS = Path(__file__).parent / "prompt"
 ROLE = "/prompt/instruction"
 ACTIVE = {"ready", "waiting", "running", "interrupted"}
-MAXIMUM_WORKERS = 6
 
 
 def goal_path(goal):
@@ -30,16 +30,21 @@ def reference(brain, path):
 
 
 class Project:
-    def __init__(self, root, model, parallel=3):
+    def __init__(self, root, parallel=3):
         self.root = root.absolute()
         self.descriptor = lock_project(self.root)
-        self.model = model
+        try:
+            self.configuration = Configuration.load(self.root)
+        except Exception:
+            os.close(self.descriptor)
+            raise
         self.lock = threading.RLock()
         self.pool = ThreadPoolExecutor(max_workers=parallel)
         self.parallel = parallel
         self.running = set()
         self.closed = False
         self.principal = Brain(self.root, 0)
+        self.principal.workbench = 0
         self.brains = {0: self.principal}
         if not self.principal.events:
             self.principal.commit("created", {ROLE: (PROMPTS / "principal.md").read_text()},
@@ -66,7 +71,9 @@ class Project:
                 if number and brain.state["goal"] == self.principal.state["goal"]]
 
     def deliver(self, assignment):
+        previous = self.brains[assignment["number"] - 1]
         brain = Brain(self.root, assignment["number"])
+        brain.workbench = previous.workbench + 1 if previous.state["goal"] == assignment["goal"] else 1
         self.brains[brain.number] = brain
         if brain.events:
             return
@@ -88,6 +95,13 @@ class Project:
         if principal["mode"] == "waiting" and (self.unread() or not any(
                 brain.state["mode"] in ACTIVE for brain in self.workers())):
             self.principal.commit("notified", mode="ready")
+
+    def configure(self, data):
+        with self.lock:
+            configuration = self.configuration.edited(data)
+            configuration.save(self.root)
+            self.configuration = configuration
+            return configuration.public()
 
     def command(self, action, number, command, revision, *, text="", materials=()):
         with self.lock:
@@ -222,18 +236,19 @@ class Project:
         state = brain.state
         require(state["remaining"] > 0, "调用预算已耗尽")
         call = self.prepare(brain)
+        model = self.configuration.for_workbench(brain.workbench)
         ticket = len(brain.events) + 1
         turn = key("turns", ticket)
-        brain.commit("inference", {turn + "/context": call}, command=command, mode="running",
+        brain.commit("inference", {turn + "/context": call}, command=command, mode="running", model=model.identity,
                      ticket=ticket, remaining=state["remaining"] - 1, error="")
         self.running.add(brain.number)
-        self.pool.submit(self.infer, brain, ticket, call)
+        self.pool.submit(self.infer, brain, ticket, call, model)
 
-    def infer(self, brain, ticket, call):
+    def infer(self, brain, ticket, call, model):
         usage = None
         context = call["context"]
         try:
-            proposal, usage = self.model.complete(call["instruction"], context)
+            proposal, usage = model.complete(call["instruction"], context)
             with self.lock:
                 if brain.state["ticket"] == ticket:
                     self.apply(brain, ticket, call, proposal, usage)
@@ -318,9 +333,12 @@ class Project:
     def snapshot(self):
         with self.lock:
             events = sorted((event for brain in self.brains.values() for event in brain.events), key=lambda event: event["time"])
-            return dict(model=self.model.name, revision=sum(bool(event["command"]) for event in events),
+            return dict(models=[self.configuration.models[name].identity for name in self.configuration.bindings],
+                        configurationPath=str(self.root / "config.json"),
+                        revision=sum(bool(event["command"]) for event in events),
                         running=sorted(self.running), events=events,
-                        brains=[dict(number=brain.number, state=brain.state.copy(), keys=list(brain.published),
+                        brains=[dict(number=brain.number, workbench=brain.workbench, state=brain.state.copy(), keys=list(brain.published),
+                                     report=next((brain.read(path) for path in brain.entries("/reports/")), None),
                                      mission=brain.read(goal_path(brain.state["goal"]) + "/instruction") if brain.state["goal"] else "")
                                 for brain in self.brains.values()],
                         conversation=[dict(path=path, **self.principal.read(path)) for path in self.principal.entries("/conversation/")])
