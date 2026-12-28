@@ -2,19 +2,26 @@
 
 **一个主脑对用户负责，工作脑按需递归拆分任务，主脑直属的社会关系部长统一登记组织关系。每个脑独享一个 [KVSpace](https://github.com/array2d/kvspace)。**
 
-主脑和每个工作台可以分别选用 OpenAI 或 Claude 风格的模型接口。宿主把提示词、实际输入、动作、回执与证据写入独立的原生 KVSpace。浏览器通过同一个宿主观察并控制运行。
+主脑和每个工作台可以分别选用 OpenAI 或 Claude 风格的模型接口。宿主通过 [kvlangxvalue](https://github.com/array2d/kvlangxvalue) 创建带类型的值，由 KVSpace 负责路径寻址与分配。浏览器通过同一个宿主观察并控制运行。
 
 [任务签名](#任务签名) · [递归委派](#递归委派) · [社会关系部长](#社会关系部长) · [模型配置](#模型配置) · [一次完整探索](#一次完整探索) · [空间与权限](#空间与权限) · [提示词金字塔](#提示词金字塔) · [智能体循环](#智能体循环) · [观察和控制面板](#观察和控制面板) · [验收](#验收)
 
 ## 启动
 
-需要支持稀疏文件的 macOS 或 Linux、Python 3.9 及以上、CMake、C 编译器。推理需要下文两种接口之一。以下命令在 Canopy 根目录执行。如已有同级的 KVSpace 源码和对应构建，可跳过第一段。
+需要支持稀疏文件的 macOS 或 Linux、Python 3.9 及以上、CMake 3.20 及以上和 C11 编译器。以下命令在 Canopy 根目录执行。使用 kvlangxvalue 的 [deps.json](https://github.com/array2d/kvlangxvalue/blob/5e8c3425c8c11f0cbb29b38ea28a05532b1828aa/deps.json) 指定的 KVSpace 版本，同时构建两个共享库。已有对应构建时可跳过第一段。
 
 ```sh
-git clone --branch v0.3.41 --depth 1 https://github.com/array2d/kvspace.git ../kvspace
+git clone https://github.com/array2d/kvlangxvalue.git ../kvlangxvalue
+git -C ../kvlangxvalue checkout --detach 5e8c3425c8c11f0cbb29b38ea28a05532b1828aa
+kvspace_revision=$(python3 -c 'import json; print(json.load(open("../kvlangxvalue/deps.json"))["kvspace"])')
+git clone --branch "$kvspace_revision" --depth 1 https://github.com/array2d/kvspace.git ../kvspace
 bash ../kvspace/ci/deps.sh
 cmake -S ../kvspace -B ../kvspace/build -DBUILD_TESTING=OFF
 cmake --build ../kvspace/build --target kvspace -j
+cmake -S ../kvlangxvalue -B ../kvlangxvalue/build -DBUILD_TESTING=OFF -DKVLANG_XVALUE_BUILD_KVI=OFF \
+  -DKVLANG_KVSPACE_INCLUDE_DIRECTORY="$PWD/../kvspace/include" \
+  -DKVLANG_KVSPACE_LIB_DIRECTORY="$PWD/../kvspace/build"
+cmake --build ../kvlangxvalue/build --target kvlang_xvalue -j
 ```
 
 以本地 Ollama 的 OpenAI 兼容接口为例，启动 Ollama 并执行 `ollama pull qwen2.5-coder:7b`。使用其他服务时可直接启动面板，在「模型配置」中填写接口。
@@ -22,6 +29,7 @@ cmake --build ../kvspace/build --target kvspace -j
 ```sh
 export PYTHONPATH="$PWD/../kvspace/bindings/py"
 export KVSPACE_LIBRARY_DIR="$PWD/../kvspace/build"
+export KVLANG_XVALUE_LIBRARY_DIR="$PWD/../kvlangxvalue/build/lib"
 python3 server.py
 ```
 
@@ -120,7 +128,7 @@ ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic CANOPY_CLAUDE_MODEL=deepse
 ### 实现入口
 
 - [agent_loop.py](agent_loop.py) 管理组织登记、递归委派、上下文、暂停、单步和迟到结果。
-- [memory.py](memory.py) 负责原生 KVSpace 和按事件发布，具名读写参的叶子直接保存 UTF-8 文本，事件和调用记录用 JSON 编码。
+- [memory.py](memory.py) 通过 `kvlangXvalueNewChar` 写入 `[]char/utf8`，通过 KVSpace Python 绑定读取值和属性。读写参的叶子直接保存 UTF-8 文本，事件和调用记录用 JSON 编码。跨脑投递逐叶复制正文、全部属性和存储标记。
 - [model.py](model.py) 管理项目配置，按接口格式提交本轮允许的动作，记录模型、词元数和耗时。
 - [server.py](server.py) 提供本地服务。[面板](site/index.html) 由 [交互逻辑](site/panel.js) 和 [样式](site/panel.css) 驱动。
 

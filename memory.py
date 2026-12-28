@@ -1,21 +1,23 @@
+import ctypes
 import fcntl
 import json
 import os
 import re
-import struct
+import sys
 import time
 from pathlib import Path
 
 import kvspace
 
 
-XVALUE_HEADER = struct.Struct("<QHB5x")
-
-
-def unpack_value(record):
-    body_length, attribute_length, storage = XVALUE_HEADER.unpack_from(record)
-    end = XVALUE_HEADER.size + body_length
-    return record[XVALUE_HEADER.size:end], record[end:end + attribute_length], storage
+def configure_storage():
+    global new_character_value
+    kvspace.configure(os.environ["KVSPACE_LIBRARY_DIR"])
+    extension = ".dylib" if sys.platform == "darwin" else ".so"
+    library = Path(os.environ["KVLANG_XVALUE_LIBRARY_DIR"]) / f"libkvlang_xvalue{extension}"
+    new_character_value = ctypes.CDLL(str(library.resolve())).kvlangXvalueNewChar
+    new_character_value.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p)
+    new_character_value.restype = ctypes.c_void_p
 
 
 def encode(value):
@@ -104,19 +106,20 @@ class Brain:
         self.published = {}
         self.state = {}
         while True:
-            record = self.space.get(key("events", len(self.events) + 1))
-            if record is None:
+            try:
+                event = self.space.xvalue(key("events", len(self.events) + 1))
+            except FileNotFoundError:
                 break
-            self.index(json.loads(unpack_value(record)[0]))
+            self.index(json.loads(bytes(event.body)))
         for path in self.published:
             self.read(path)
 
     def record(self, path):
         require(path in self.published, "Unpublished key")
-        return self.space.get(path)
+        return self.space.xvalue(path)
 
     def read(self, path):
-        body = unpack_value(self.record(path))[0]
+        body = bytes(self.record(path).body)
         if path.startswith(("/arguments/", "/results/")):
             return body.decode()
         return json.loads(body)
@@ -157,11 +160,14 @@ class Brain:
             self.published[path] = event["sequence"]
 
     def write(self, path, value):
-        if type(value) is bytes:
-            self.space.set(path, *unpack_value(value))
+        if isinstance(value, kvspace.Xvalue):
+            attributes = bytes(value)[kvspace.KVSPACE_XVALUE_HEAD_LEN + value.body_length:]
+            self.space.set(path, value.body, attributes, value.storage)
             return
         text = value if path.startswith(("/arguments/", "/results/")) else encode(value)
-        self.space.set(path, text.encode(), struct.pack("<BH", 1, 11) + b"string/utf8")
+        body = text.encode()
+        require(new_character_value(self.space._connection.handle, path.encode(), body, len(body), b"[]char/utf8"),
+                f"无法写入 XValue {path}")
 
     def commit(self, action, values=None, *, usage=None, command=None, **changes):
         values = values or {}

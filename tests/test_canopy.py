@@ -12,13 +12,13 @@ from unittest.mock import patch
 import kvspace
 
 from agent_loop import MINISTER, Project, ROLE
-from memory import XVALUE_HEADER, key, lock_project, parse_signature
+from memory import configure_storage, key, lock_project, parse_signature
 from model import Configuration, Model
 from server import serve
 
 
 def setUpModule():
-    kvspace.configure(os.environ["KVSPACE_LIBRARY_DIR"])
+    configure_storage()
 
 
 def decision(action, text, *sources):
@@ -123,7 +123,9 @@ class Run(unittest.TestCase):
         self.assertEqual(project.principal.read(key("delegations", 1))["task"]["providers"], {"人物/":2})
         self.assertEqual(snapshot["brains"][1]["state"]["task"]["providers"], {"人物/":2})
         self.assertEqual(project.brains[1].argument(key("arguments", 1) + "/人物/"), people)
-        self.assertEqual(project.brains[2].space.get(key("results", 1) + "/人物/守塔人/姓名")[16:22], "秦雾".encode())
+        name = project.brains[2].space.xvalue(key("results", 1) + "/人物/守塔人/姓名")
+        self.assertEqual(name.body, "秦雾".encode())
+        self.assertEqual(name.get_attr(1), b"[]char/utf8")
         for worker in project.workers():
             self.assertNotIn("providers", worker.state["task"])
             self.assertNotIn("providers", worker.read("/prompt" + key("goals", 1) + "/task"))
@@ -138,13 +140,32 @@ class Run(unittest.TestCase):
         with self.assertRaises(BlockingIOError):
             lock_project(self.root)
 
+    def test_native_text_and_event_reopen(self):
+        text = "第一行\x00第二行\n秦雾 🌫"
+        with patch.object(Model, "complete", Script(lambda instruction, context:
+                          plan() if context["actions"] == ["plan"] else publish(context, text)).complete):
+            self.project = Project(self.root)
+            try:
+                self.send("message", text="写作")
+                self.settled()
+            finally:
+                self.project.close()
+        project = Project(self.root)
+        self.addCleanup(project.close)
+        self.assertEqual(project.snapshot()["conversation"][-1]["outputs"]["答复"], text)
+        answer = project.principal.record(key("results", 1) + "/答复")
+        self.assertEqual(answer.body, text.encode())
+        for value in (answer, project.principal.space.xvalue(key("events", 1)), project.minister.record(key("members", 0))):
+            self.assertEqual(value.get_attr(1), b"[]char/utf8")
+
     def test_assignment_copies_only_declared_values_before_execution(self):
         project = self.open(lambda instruction, context: plan("rwfunc 交付(章节/) -> (成稿)",
                             ("rwfunc 修订(要求) -> (inplace 章节/)", "修订章节"), 要求="保留原文", 备注="仅主脑"))
         self.send("freeze")
         body = "第一行\x00第二行\n".encode()
-        attributes = b"\x01\x0b\x00string/utf8\x03\x04\x00book"
-        record = XVALUE_HEADER.pack(len(body), len(attributes), 0) + body + attributes
+        record = project.principal.space.allocate("/输入", len(body), {1:b"[]char/utf8", 3:b"book"},
+                                                  kvspace.KVSPACE_STORAGE_HOST_MEMORY)
+        record.body[:] = body
         source = key("results", 1) + "/章节/"
         self.send("message", text="写序章")
         project.principal.commit("reply", {source + "卷一/序章":record}, mode="completed", results={"章节/":source})
@@ -155,7 +176,9 @@ class Run(unittest.TestCase):
         destination = key("arguments", 2) + "/章节/卷一/序章"
         requirement = key("arguments", 2) + "/要求"
         self.assertCountEqual(worker.entries("/arguments/"), [destination, requirement])
-        self.assertEqual(worker.space.get(destination), record)
+        self.assertEqual(worker.space.get(destination), bytes(record))
+        self.assertEqual(worker.record(destination).get_attr(3), b"book")
+        self.assertNotEqual(worker.record(destination).body_address, project.principal.record(source + "卷一/序章").body_address)
         self.assertEqual(worker.space.get(requirement), project.principal.space.get(requirement))
         self.assertIsNone(worker.space.get(key("arguments", 2) + "/备注"))
         self.assertIsNone(worker.space.get(source + "卷一/序章"))

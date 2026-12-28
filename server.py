@@ -1,17 +1,14 @@
 import argparse
 import http.client
 import json
-import os
 import secrets
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-import kvspace
-
 from agent_loop import DEFAULT_WORKER_LIMIT, Project
-from memory import encode, require
+from memory import configure_storage, encode, require
 from model import Model
 
 
@@ -101,7 +98,7 @@ def main():
     parser.add_argument("--parallel", type=int, choices=range(1, 9), default=3)
     parser.add_argument("--worker-limit", type=int, default=DEFAULT_WORKER_LIMIT)
     options = parser.parse_args()
-    kvspace.configure(os.environ["KVSPACE_LIBRARY_DIR"])
+    configure_storage()
     project = Project(options.root, options.parallel, options.worker_limit)
     try:
         with serve(project, options.port) as server:
